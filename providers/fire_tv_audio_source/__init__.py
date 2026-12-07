@@ -220,7 +220,11 @@ class FireTvAudioSourceProvider(PluginProvider):
     async def _call_start(self, source: str, destination: str) -> None:
         await self._call_service(
             "audio_share_start",
-            {"player_entity_id": source, "destinations": [destination]},
+            {
+                "player_entity_id": source,
+                "destinations": [destination],
+                "activation_context": "music_assistant_source",
+            },
         )
 
     async def _wait_ready(self, source: str) -> None:
