@@ -89,7 +89,7 @@ class FireTvAudioSourceProvider(PluginProvider):
                 or not SOURCE_ENTITY.fullmatch(entity_id)
                 or not isinstance(sharing, dict)
                 or attributes.get("audio_sharing_error")
-                or state.get("state") in ("unavailable", "unknown")
+                or state.get("state") == "unavailable"
             ):
                 continue
             result[entity_id] = state

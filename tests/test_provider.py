@@ -189,6 +189,14 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details.path, "http://127.0.0.1:8099/fire-tv/family_room_tv_session.mp3")
         self.assertEqual(self.client.calls, [])
 
+    async def test_unknown_session_state_with_audio_sharing_remains_available(self):
+        self.states[0]["state"] = "unknown"
+        sources = await self.provider.get_audio_sources()
+        self.assertIn(
+            "fire_tv:media_player.family_room_tv_session",
+            [item.item_id for item in sources],
+        )
+
     async def test_same_source_reuse_and_source_isolation(self):
         family = "fire_tv:media_player.family_room_tv_session"
         movie = "fire_tv:media_player.movie_room_tv_session"
