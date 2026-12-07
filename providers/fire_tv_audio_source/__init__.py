@@ -136,6 +136,7 @@ class FireTvAudioSourceProvider(PluginProvider):
                     can_seek=False,
                     can_next_previous=False,
                     exclusive=True,
+                    can_initiate=True,
                     allow_external_trigger=False,
                 )
             )

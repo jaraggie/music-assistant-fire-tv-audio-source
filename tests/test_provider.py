@@ -171,6 +171,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             "fire_tv:media_player.family_room_tv_session",
             "fire_tv:media_player.movie_room_tv_session",
         ])
+        self.assertTrue(all(item.can_initiate for item in sources))
         details = await self.provider.get_stream_details(
             sources[0].item_id, provider_module.MediaType.AUDIO_SOURCE
         )
