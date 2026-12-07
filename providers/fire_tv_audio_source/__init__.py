@@ -93,6 +93,13 @@ class FireTvAudioSourceProvider(PluginProvider):
             ):
                 continue
             result[entity_id] = state
+        logger = getattr(self, "logger", None)
+        if logger:
+            logger.info(
+                "Fire TV source discovery inspected %d media players and found %s",
+                len(states),
+                sorted(result),
+            )
         return result
 
     async def _source_state(self, source: str) -> dict[str, Any]:
@@ -132,6 +139,9 @@ class FireTvAudioSourceProvider(PluginProvider):
                     allow_external_trigger=False,
                 )
             )
+        logger = getattr(self, "logger", None)
+        if logger:
+            logger.info("Fire TV source catalog returned %d sources", len(sources))
         return sources
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
