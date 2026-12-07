@@ -1,0 +1,15 @@
+name: Music Assistant catalog checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  catalog:
+    uses: music-assistant/community-catalog/.github/workflows/check-provider.yml@main
+    with:
+      folder: src/fire_tv_audio_source
+      channel: nightly

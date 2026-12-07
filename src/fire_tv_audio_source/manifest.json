@@ -1,0 +1,12 @@
+{
+  "type": "plugin",
+  "domain": "fire_tv_audio_source",
+  "stage": "alpha",
+  "name": "Fire TV Audio Source",
+  "description": "Expose explicitly enabled Fire TV audio feeds as selectable Music Assistant sources.",
+  "codeowners": ["@jaraggie"],
+  "documentation": "https://github.com/jaraggie/music-assistant-fire-tv-audio-source",
+  "multi_instance": false,
+  "depends_on": "hass",
+  "requirements": []
+}
