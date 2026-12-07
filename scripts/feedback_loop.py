@@ -33,6 +33,8 @@ def run_tests() -> None:
 
 
 def validate_evidence(path: Path) -> None:
+    if not path.is_absolute():
+        path = ROOT / path
     raw = path.read_text()
     if SECRET_PATTERN.search(raw):
         raise SystemExit("evidence appears to contain a credential-like value")
