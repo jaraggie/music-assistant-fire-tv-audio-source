@@ -114,13 +114,19 @@ class FakeHassProvider:
 
 
 class Player:
-    def __init__(self, name):
+    def __init__(self, name, identifiers=None):
         self.name = name
+        self.player_id = name.lower().replace(" ", "-")
+        self.device_info = types.SimpleNamespace(identifiers=identifiers or {})
 
 
 class Players:
     def get_player(self, player_id):
-        return {"kitchen-player": Player("Kitchen Echo"), "master-player": Player("Master Echo")}.get(player_id)
+        return {
+            "kitchen-player": Player("Kitchen Echo"),
+            "master-player": Player("Master Echo"),
+            "metadata-player": Player("Amazon AFTA", {"hass": "media_player.kitchen_echo"}),
+        }.get(player_id)
 
 
 class Mass:
@@ -205,6 +211,13 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             await self.provider.on_source_selected(
                 "fire_tv:media_player.movie_room_tv_session", "ignored", "kitchen-player", "s4"
             )
+
+    async def test_destination_uses_player_metadata_identity(self):
+        family = "fire_tv:media_player.family_room_tv_session"
+        await self.provider.on_source_selected(family, "ignored", "metadata-player", "s1")
+        self.assertEqual(
+            self.client.calls[0][2]["destinations"], ["media_player.kitchen_echo"]
+        )
 
 
 if __name__ == "__main__":

@@ -168,6 +168,23 @@ class FireTvAudioSourceProvider(PluginProvider):
     def _compact(value: str) -> str:
         return "".join(character for character in value.lower() if character.isalnum())
 
+    @classmethod
+    def _player_identity_candidates(cls, owner_player_id: str, player: Any) -> list[str]:
+        candidates = [owner_player_id]
+        for attribute in ("name", "display_name", "player_id"):
+            value = getattr(player, attribute, None)
+            if isinstance(value, str):
+                candidates.append(value)
+        device_info = getattr(player, "device_info", None)
+        identifiers = getattr(device_info, "identifiers", None)
+        if isinstance(identifiers, dict):
+            candidates.extend(
+                value
+                for value in (*identifiers.keys(), *identifiers.values())
+                if isinstance(value, str)
+            )
+        return list(dict.fromkeys(candidates))
+
     def _destination(self, owner_player_id: str, state: dict[str, Any]) -> str:
         sharing = (state.get("attributes") or {}).get("audio_sharing") or {}
         allowed = {
@@ -178,13 +195,11 @@ class FireTvAudioSourceProvider(PluginProvider):
         if owner_player_id in allowed:
             return owner_player_id
         player = self.mass.players.get_player(owner_player_id)
-        player_name = getattr(player, "name", None) or getattr(player, "display_name", None)
-        candidates = [owner_player_id, player_name]
-        for candidate in candidates:
-            if not isinstance(candidate, str):
-                continue
+        for candidate in self._player_identity_candidates(owner_player_id, player):
             compact = self._compact(candidate)
             for entity_id, name in allowed.items():
+                if candidate == entity_id:
+                    return entity_id
                 target = self._compact(str(name))
                 if compact == target or compact.removesuffix("show") == target.removesuffix("show"):
                     return entity_id
