@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / "src/fire_tv_audio_source/manifest.json"
+MANIFEST = ROOT / "providers/fire_tv_audio_source/manifest.json"
 
 
 def validate_manifest() -> None:

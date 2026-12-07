@@ -82,7 +82,7 @@ def install_stubs():
 
 
 install_stubs()
-module_path = Path(__file__).parents[1] / "src/fire_tv_audio_source/__init__.py"
+module_path = Path(__file__).parents[1] / "providers/fire_tv_audio_source/__init__.py"
 spec = importlib.util.spec_from_file_location("fire_tv_audio_source", module_path)
 provider_module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = provider_module

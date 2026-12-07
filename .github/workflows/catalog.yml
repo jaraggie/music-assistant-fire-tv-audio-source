@@ -11,5 +11,5 @@ jobs:
   catalog:
     uses: music-assistant/community-catalog/.github/workflows/check-provider.yml@main
     with:
-      folder: src/fire_tv_audio_source
+      folder: providers/fire_tv_audio_source
       channel: nightly

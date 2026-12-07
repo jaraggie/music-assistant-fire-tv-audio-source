@@ -20,8 +20,8 @@ def main() -> int:
     output = ROOT / args.output
     output.parent.mkdir(parents=True, exist_ok=True)
     files = [
-        ROOT / "src/fire_tv_audio_source/__init__.py",
-        ROOT / "src/fire_tv_audio_source/manifest.json",
+        ROOT / "providers/fire_tv_audio_source/__init__.py",
+        ROOT / "providers/fire_tv_audio_source/manifest.json",
     ]
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.write(files[0], "fire_tv_audio_source/__init__.py")
