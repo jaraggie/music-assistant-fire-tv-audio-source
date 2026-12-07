@@ -205,12 +205,22 @@ class FireTvAudioSourceProvider(PluginProvider):
                     return entity_id
         raise MediaNotFoundError("Selected MA player is not an authorized Fire TV destination")
 
-    async def _call_start(self, source: str, destination: str) -> None:
+    async def _call_service(
+        self, service: str, service_data: dict[str, Any]
+    ) -> None:
         hass = self._hass_provider()
-        await hass.hass.call_service(
+        await hass.hass.send_command(
+            "call_service",
             domain="fire_tv_snapshot",
-            service="audio_share_start",
-            service_data={"player_entity_id": source, "destinations": [destination]},
+            service=service,
+            service_data=service_data,
+            return_response=False,
+        )
+
+    async def _call_start(self, source: str, destination: str) -> None:
+        await self._call_service(
+            "audio_share_start",
+            {"player_entity_id": source, "destinations": [destination]},
         )
 
     async def _wait_ready(self, source: str) -> None:
@@ -247,11 +257,7 @@ class FireTvAudioSourceProvider(PluginProvider):
             return
         if self._active_source != source or not self._owns_activation:
             return
-        await self._hass_provider().hass.call_service(
-            domain="fire_tv_snapshot",
-            service="audio_share_stop",
-            service_data={"player_entity_id": source},
-        )
+        await self._call_service("audio_share_stop", {"player_entity_id": source})
         self._active_source = None
         self._owns_activation = False
 

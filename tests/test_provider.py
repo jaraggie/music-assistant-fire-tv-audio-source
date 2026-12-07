@@ -94,7 +94,12 @@ class FakeHaClient:
         self.states = states
         self.calls = []
 
-    async def call_service(self, *, domain, service, service_data):
+    async def send_command(self, command, **kwargs):
+        self.assert_command = command
+        self.return_response = kwargs.get("return_response")
+        domain = kwargs["domain"]
+        service = kwargs["service"]
+        service_data = kwargs["service_data"]
         self.calls.append((domain, service, service_data))
         for state in self.states:
             if state["entity_id"] == service_data.get("player_entity_id"):
@@ -218,6 +223,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.client.calls[0][2]["destinations"], ["media_player.kitchen_echo"]
         )
+        self.assertFalse(self.client.return_response)
 
 
 if __name__ == "__main__":
