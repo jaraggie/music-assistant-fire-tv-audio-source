@@ -214,6 +214,14 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_post_expiry_selection_and_rejections(self):
         family = "fire_tv:media_player.family_room_tv_session"
         await self.provider.on_source_selected(family, "ignored", "kitchen-player", "s1")
+        self.assertEqual(
+            {
+                "player_entity_id": "media_player.family_room_tv_session",
+                "destinations": ["media_player.kitchen_echo"],
+                "activation_context": "music_assistant_source",
+            },
+            self.client.calls[0][2],
+        )
         self.states[0]["attributes"]["audio_sharing"].update({"state": "idle", "generation": None})
         await self.provider.on_source_selected(family, "ignored", "master-player", "s2")
         with self.assertRaises(Exception):
