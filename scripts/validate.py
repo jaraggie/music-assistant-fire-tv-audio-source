@@ -11,10 +11,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "providers/fire_tv_audio_source/manifest.json"
+STRINGS = ROOT / "providers/fire_tv_audio_source/strings.json"
 
 
 def validate_manifest() -> None:
     manifest = json.loads(MANIFEST.read_text())
+    strings = json.loads(STRINGS.read_text())
+    if not isinstance(strings, dict):
+        raise SystemExit("provider strings must be a JSON object")
     required = {"type", "domain", "name", "description", "documentation", "requirements"}
     missing = sorted(required - manifest.keys())
     if missing:
