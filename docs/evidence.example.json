@@ -1,0 +1,17 @@
+{
+  "provider_version": "0.1.0a1",
+  "artifact_sha256": "example-only",
+  "checks": {
+    "source_discovery": {"status": "pass", "evidence": "MA API source listing"},
+    "cold_selection": {"status": "pass", "evidence": "native selection feedback"},
+    "post_expiry_selection": {"status": "pass", "evidence": "new generation after expiry"},
+    "same_source_reuse": {"status": "pass", "evidence": "second destination reused generation"},
+    "source_isolation": {"status": "pass", "evidence": "different source rejected"},
+    "probe_side_effects": {"status": "pass", "evidence": "scan and stream probe made no service calls"},
+    "rollback": {"status": "pass", "evidence": "dev provider removed and baseline restored"}
+  },
+  "physical_audio": {
+    "status": "not_run",
+    "evidence": "Example fixture only; replace with separately observed confirmation."
+  }
+}

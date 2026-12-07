@@ -1,0 +1,18 @@
+[project]
+name = "music-assistant-fire-tv-audio-source"
+version = "0.1.0a1"
+description = "Experimental Music Assistant provider for enabled Fire TV audio sources."
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

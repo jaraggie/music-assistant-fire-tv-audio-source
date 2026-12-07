@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+dist/
+evidence*.json
+!docs/evidence.example.json
+.venv/
