@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import re
 from typing import TYPE_CHECKING, Any
 
+from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, create_connected_players_entry
 from music_assistant.models.plugin import PluginProvider
 from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
@@ -25,6 +27,15 @@ SOURCE_PREFIX = "fire_tv:"
 READER_BASE = "http://127.0.0.1:8099"
 SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
 SOURCE_ENTITY = re.compile(r"media_player\.[a-z0-9_]+\Z")
+
+
+def connected_players_entry(mass: MusicAssistant, selected: Any):
+    """Use the native multi-select and retain saved players that are temporarily offline."""
+    entry = create_connected_players_entry(mass, list(selected) if isinstance(selected, list) else [])
+    return replace(
+        entry, label="Connected players",
+        description="Saved outputs for Play on default players. Choose up to two independent players or an existing Music Assistant group.",
+    )
 
 
 def source_item_id(source_entity: str) -> str:
@@ -75,8 +86,11 @@ class FireTvAudioSourceProvider(PluginProvider):
         from music_assistant_models.config_entries import ConfigEntry
         from music_assistant_models.enums import ConfigEntryType
 
-        return (ConfigEntry(key="family_room_pilot", type=ConfigEntryType.BOOLEAN,
-                            label="Use the Family Room capture pilot", default_value=False),)
+        return (
+            ConfigEntry(key="family_room_pilot", type=ConfigEntryType.BOOLEAN,
+                        label="Use the Family Room capture pilot", default_value=False),
+            connected_players_entry(self.mass, self.get_config_value(CONF_CONNECTED_PLAYERS)),
+        )
 
     def _hass_provider(self):
         provider = self.mass.get_provider("hass")

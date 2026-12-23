@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -9,9 +10,18 @@ from datetime import datetime, timezone
 from time import monotonic
 from uuid import uuid4
 
-from aiohttp import ClientError, ClientTimeout, web
-from music_assistant_models.enums import ContentType, MediaType, StreamType
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from aiohttp import ClientError, ClientTimeout
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user, has_scope
+from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
+from music_assistant_models.auth import Scope
+from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry
+from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType, StreamType
+from music_assistant_models.errors import (
+    ActionUnavailable,
+    InsufficientPermissions,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+)
 from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
@@ -23,6 +33,13 @@ START_TIMEOUT = 125
 APP_CHANGE_TIMEOUT = 18
 LIVE_SAMPLE_INTERVAL = 5
 STARTUP_HISTORY = 16
+REFRESH_DIAGNOSTICS = "refresh_fire_tv_diagnostics"
+PLAY_DEFAULT_PLAYERS = "play_fire_tv_on_default_players"
+MAX_DEFAULT_OUTPUTS = 2
+LISTENING_ACTIONS = {
+    "fire_tv_matching_audio": "Matching audio reported",
+    "fire_tv_audio_issue": "Audio issue reported",
+}
 PENDING = {"starting", "awaiting_confirmation"}
 AUDIO_FORMAT = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=48000,
                            bit_depth=16, channels=2)
@@ -321,216 +338,178 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
                 and status.get("state") == "live"):
             self._remember_status(status)
 
-    async def handle_page_request(self, request, path):
-        if request.method != "GET":
-            raise web.HTTPMethodNotAllowed(request.method, ["GET"])
-        if path == "status":
-            lease = self._pilot
-            status = self._last_state
-            recent = list(self._startup_history)
-            state = status.get("state") or "failed"
-            sample_age = None if self._last_state_at is None else (
-                asyncio.get_running_loop().time() - self._last_state_at
-            )
-            program = status.get("program")
-            if (state != "live" or sample_age is None or not isinstance(program, dict)
-                    or type(program.get("valid_for_seconds")) not in (int, float)
-                    or not 0 <= sample_age < program["valid_for_seconds"]):
-                program = None
-            return web.json_response({
-                "state": state, "message": MESSAGES.get(state, MESSAGES["failed"]),
-                "app": status.get("source_package"),
-                "program": program,
-                "capture_rms": status.get("qualifying_window_rms") if status.get("qualifying_window_rms") is not None
-                else status.get("window_rms"),
-                "qualification_level": status.get("qualifying_window_rms") is not None,
-                "bridge_frames": status.get("bridge_frames"), "bridge_drops": status.get("bridge_queue_drops"),
-                "bridge_gaps": status.get("bridge_sequence_gaps"), "bridge_readers": status.get("bridge_readers"),
-                "bridge_reader_queue_depth_chunks": status.get("bridge_reader_queue_depth_chunks"),
-                "bridge_slow_readers_disconnected": status.get("bridge_slow_readers_disconnected"),
-                "next_action": REASON_ACTIONS.get(
-                    status.get("reason"), NEXT_ACTIONS.get(state, NEXT_ACTIONS["failed"])
-                ),
-                "sample_age_s": round(sample_age) if sample_age is not None else None,
-                "bridge_frame_age_s": status.get("bridge_sample_age_seconds"),
-                "native_timing_ms": {key: status.get("native_" + key + "_ms") for key in (
-                    "recorder_bound", "first_verified_window", "publisher_connected",
-                )},
-                "startup": lease.timing if lease is not None else (recent[0] if recent else None),
-                "recent_startups": recent,
-            })
-        if path == "status.js":
-            return web.Response(text=STATUS_JS, content_type="application/javascript")
-        if path == "status.css":
-            return web.Response(text=STATUS_CSS, content_type="text/css")
-        if path:
-            raise web.HTTPNotFound()
-        return web.Response(text=STATUS_HTML, content_type="text/html")
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        base = await super().get_config_entries()
+        play = ConfigEntry(key=PLAY_DEFAULT_PLAYERS, type=ConfigEntryType.ACTION,
+                           label="Play on default players", action=PLAY_DEFAULT_PLAYERS,
+                           action_label="Play on default players", depends_on=CONF_CONNECTED_PLAYERS)
+        return (*base, play, *self._diagnostic_entries())
 
+    async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...] | ConfigActionResult:
+        if action == REFRESH_DIAGNOSTICS:
+            return await self.get_config_entries()
+        if action == PLAY_DEFAULT_PLAYERS:
+            return await self._play_on_default_players()
+        if action not in LISTENING_ACTIONS:
+            raise ActionUnavailable("Unknown Fire TV audio configuration action")
+        lease = self._pilot
+        if (lease is None or self._last_state.get("state") != "live"
+                or "request_to_ma_pcm_ms" not in lease.timing):
+            raise ActionUnavailable("Start a Family Room TV share and wait for audio first")
+        lease.timing["listening_result"] = LISTENING_ACTIONS[action]
+        return await self.get_config_entries()
 
-STATUS_HTML = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Family Room TV audio</title><link rel="stylesheet" href="./status.css"></head>
-<body><main>
-<header><h1>Family Room TV audio</h1><p id="state" role="status">Checking capture status…</p>
-<p id="next-action"></p></header>
-<div class="program" id="program" hidden><img id="program-art" alt="" referrerpolicy="no-referrer" hidden>
-<div><p><strong id="program-title"></strong></p><p class="muted" id="program-subtitle"></p></div></div>
-<section aria-labelledby="feed-heading">
-<h2 id="feed-heading">Playback check</h2>
-<details><summary>How to run the check</summary><ol>
-<li>Play an audible program on Family Room TV.</li>
-<li>In Music Assistant, choose an output, then select <strong>Family Room TV</strong> under
-<strong>Live sources</strong>. Approve the TV prompt if it appears.</li>
-<li>Listen on the selected output and record what you hear below. Stop playback in Music Assistant when finished.</li>
-</ol></details>
-<dl class="stages"><dt>Music Assistant requested the stream</dt><dd id="capture-request">—</dd>
-<dt>TV capture start replied</dt><dd id="capture-reply">—</dd>
-<dt>Time awaiting TV approval</dt><dd id="approval-wait">—</dd>
-<dt id="verified-label">Verified bridge audio reported</dt><dd id="verified-audio">—</dd>
-<dt>Music Assistant received audio</dt><dd id="ma-pcm">—</dd></dl>
-<p class="muted">Times run from the Music Assistant stream request. The listening result stays in this tab.</p>
-<div class="actions"><button id="heard" type="button" disabled>Heard matching audio</button>
-<button id="audio-issue" type="button" disabled>Audio issue</button></div>
-<p id="listening-result" role="status"></p>
-</section>
-<details><summary>Capture metrics</summary><p class="muted" id="sample-age"></p>
-<dl><dt>Playback app</dt><dd id="app">—</dd><dt id="level-label">Capture level (PCM RMS)</dt><dd id="level">—</dd>
-<dt>Bridge frames</dt><dd id="frames">—</dd><dt>Bridge queue drops</dt><dd id="drops">—</dd>
-<dt>Bridge sequence gaps</dt><dd id="gaps">—</dd><dt>Bridge readers</dt><dd id="readers">—</dd>
-<dt>Deepest reader queue (chunks)</dt><dd id="reader-queue-depth">—</dd>
-<dt>Slow readers disconnected</dt><dd id="slow-readers">—</dd>
-<dt>Bridge readiness to Music Assistant observation</dt><dd id="bridge-observation">—</dd>
-<dt>Start reply to readiness observed</dt><dd id="audio-after-reply">—</dd></dl>
-<h2>On the TV</h2><p class="muted">Elapsed time from the TV's capture command.</p>
-<dl><dt>Recorder bound to the app</dt><dd id="recorder-bound">—</dd>
-<dt>First qualifying audio window</dt><dd id="verified-window">—</dd>
-<dt>Publisher connected</dt><dd id="publisher-connected">—</dd></dl></details>
-<details><summary>Recent attempts</summary><div class="table-scroll">
-<table><thead><tr><th scope="col">Started</th><th scope="col">Start reply</th><th scope="col">TV approval wait</th>
-<th scope="col">First bridge frame</th><th scope="col">Readiness observed</th><th scope="col">Outcome</th></tr></thead>
-<tbody id="startup-history"></tbody></table></div></details>
-</main><script src="./status.js"></script></body></html>"""
+    async def _play_on_default_players(self) -> ConfigActionResult:
+        user = get_current_user()
+        if user is None or not has_scope(user, Scope.PLAYERS_CONTROL):
+            raise InsufficientPermissions("Player control permission is required to start a share")
+        saved = self.get_config_value(CONF_CONNECTED_PLAYERS)
+        if not isinstance(saved, list) or not saved:
+            raise ActionUnavailable("Save at least one connected player first")
+        await self._source_state(FAMILY)
+        controller = self.mass.players
+        players = {}
+        for player_id in saved:
+            if not isinstance(player_id, str) or not player_id:
+                raise ActionUnavailable("Reconfigure the connected players before sharing")
+            player = controller.get_player(player_id, raise_unavailable=True)
+            if player is None:
+                raise ActionUnavailable("A connected player is unavailable. Reconfigure the defaults before sharing.")
+            controller.check_player_access(player.player_id)
+            if player.synced_to or player.active_group:
+                raise ActionUnavailable(f"{player.name} is already grouped. Choose that group in Connected players.")
+            players[player.player_id] = player
+        if len(players) > MAX_DEFAULT_OUTPUTS:
+            raise ActionUnavailable("Choose up to two independent players or select an existing group")
+        for player in players.values():
+            members = set(player.group_members or ()) | set(player.static_group_members or ())
+            members.discard(player.player_id)
+            if members.intersection(players):
+                raise ActionUnavailable(f"Choose {player.name} or its individual players in Connected players")
 
-STATUS_CSS = """html { color-scheme: light dark; font: 100%/1.5 system-ui, sans-serif; }
-body { margin: 0; background: Canvas; color: CanvasText; }
-main { max-width: 44rem; margin: auto; padding: clamp(1rem, 4vw, 2.5rem); }
-h1, h2, p { margin: 0 0 .5rem; }
-h1 { font-size: 1.8rem; }
-h2 { font-size: 1.2rem; }
-.program:not([hidden]) { display: flex; align-items: center; gap: .75rem; margin-top: .9rem; }
-.program img { width: 5.5rem; aspect-ratio: 16/9; object-fit: cover; border-radius: .3rem; }
-section, main > details { margin-top: 1.25rem; border-top: 1px solid GrayText; padding-top: 1rem; }
-summary { cursor: pointer; font-weight: 600; }
-ol { padding-inline-start: 1.5rem; }
-li + li { margin-top: .35rem; }
-dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .4rem 1rem; margin: 1rem 0; }
-dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.muted { color: GrayText; font-size: .9rem; }
-.actions { display: flex; gap: .5rem; flex-wrap: wrap; margin: .9rem 0 .5rem; }
-button { font: inherit; padding: .45rem .75rem; cursor: pointer; min-height: 2.75rem; }
-button:disabled { cursor: default; }
-.table-scroll { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; margin-top: .5rem; text-align: start; }
-th, td { text-align: start; padding: .35rem .5rem .35rem 0; }
-"""
+        source = f"{self.instance_id}://audio_source/{ITEM}"
+        results = await asyncio.gather(*(controller.select_source(player_id, source) for player_id in players),
+                                       return_exceptions=True)
+        requested, unavailable = [], []
+        for player, result in zip(players.values(), results, strict=True):
+            if isinstance(result, BaseException):
+                unavailable.append(player.name)
+            else:
+                requested.append(player.name)
+        if not requested:
+            raise ActionUnavailable("Music Assistant could not request playback on the connected players")
+        message = "Playback requested on " + ", ".join(requested) + "."
+        if unavailable:
+            message += " Music Assistant could not start " + ", ".join(unavailable) + "."
+        return ConfigActionResult(message=message)
 
-STATUS_JS = """function duration(ms) {
-    if (typeof ms !== 'number') return '—';
-    return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
-}
+    def _diagnostic_entries(self) -> list[ConfigEntry]:
+        snapshot = self.diagnostic_snapshot()
+        startup = snapshot["startup"] or {}
+        native = snapshot["native_timing_ms"]
+        program = snapshot["program"] or {}
 
-let lastAttempt = null;
-const heard = document.getElementById('heard');
-const issue = document.getElementById('audio-issue');
-const result = document.getElementById('listening-result');
-heard.addEventListener('click', () => {
-    result.textContent = 'Listening check passed for this attempt.';
-});
-issue.addEventListener('click', () => {
-    result.textContent = 'Audio issue. Check the selected output and the last stage reached above.';
-});
+        def label(key, text):
+            return ConfigEntry(key=key, type=ConfigEntryType.LABEL, label=text)
 
-function showStartup(startup, attempts) {
-    const key = startup ? `${startup.started_at}/${startup.attempt}` : null;
-    if (key !== lastAttempt) {
-        result.textContent = '';
-        lastAttempt = key;
-    }
-    document.getElementById('capture-request').textContent = startup ? 'Received' : '—';
-    document.getElementById('verified-label').textContent = typeof startup?.request_to_first_bridge_pcm_ms === 'number'
-        ? 'First verified bridge frame' : 'Verified bridge audio reported';
-    document.getElementById('verified-audio').textContent =
-        duration(startup?.request_to_first_bridge_pcm_ms ?? startup?.request_to_verified_audio_ms);
-    document.getElementById('bridge-observation').textContent =
-        duration(startup?.bridge_to_ma_observation_ms);
-    document.getElementById('capture-reply').textContent =
-        duration(startup?.request_to_capture_start_reply_ms);
-    document.getElementById('approval-wait').textContent = duration(startup?.approval_wait_ms);
-    document.getElementById('audio-after-reply').textContent =
-        duration(startup?.capture_start_reply_to_verified_audio_ms);
-    document.getElementById('ma-pcm').textContent = duration(startup?.request_to_ma_pcm_ms);
-    const outcomes = {verified: 'Verified', timed_out: 'Timed out', failed: 'Failed', canceled: 'Canceled'};
-    const rows = attempts.map(attempt => {
-        const row = document.createElement('tr');
-        const outcome = outcomes[attempt.outcome] ?? '—';
-        const values = [new Date(attempt.started_at).toLocaleString(),
-            duration(attempt.request_to_capture_start_reply_ms), duration(attempt.approval_wait_ms),
-            duration(attempt.request_to_first_bridge_pcm_ms),
-            duration(attempt.request_to_verified_audio_ms),
-            attempt.outcome === 'verified' ? outcome : `${outcome} after ${duration(attempt.elapsed_ms)}`];
-        for (const value of values) row.insertCell().textContent = value;
-        return row;
-    });
-    document.getElementById('startup-history').replaceChildren(...rows);
-}
+        def action(key, title):
+            return ConfigEntry(key=key, type=ConfigEntryType.ACTION, label=title,
+                               action=key, action_label=title)
 
-function showProgram(program) {
-    const available = Boolean(program?.title);
-    const artwork = document.getElementById('program-art');
-    document.getElementById('program').hidden = !available;
-    document.getElementById('program-title').textContent = program?.title ?? '';
-    document.getElementById('program-subtitle').textContent = program?.subtitle ?? '';
-    artwork.hidden = !available || !program.artwork_url;
-    if (artwork.hidden) artwork.removeAttribute('src');
-    else if (artwork.getAttribute('src') !== program.artwork_url) artwork.src = program.artwork_url;
-}
+        def duration(value):
+            if type(value) not in (int, float):
+                return "—"
+            return f"{value:g} ms" if value < 1000 else f"{value / 1000:.2f} s"
 
-async function update() {
-    try {
-        const response = await fetch('./status', {cache: 'no-store'});
-        if (!response.ok) throw new Error('Status unavailable');
-        const status = await response.json();
-        showProgram(status.program);
-        document.getElementById('state').textContent = status.message;
-        document.getElementById('next-action').textContent = status.next_action;
-        document.getElementById('sample-age').textContent = status.sample_age_s == null
-            ? '' : `Capture snapshot sampled ${status.sample_age_s} s ago.` + (status.bridge_frame_age_s == null
-                ? '' : ` Latest bridge frame was ${duration(Math.round(status.bridge_frame_age_s * 1000))} old at sampling.`);
-        document.getElementById('app').textContent = status.app ?? '—';
-        document.getElementById('level-label').textContent = status.qualification_level
-            ? 'Qualifying audio level (PCM RMS)' : 'Capture level (PCM RMS)';
-        document.getElementById('level').textContent = status.capture_rms ?? '—';
-        document.getElementById('frames').textContent = status.bridge_frames ?? '—';
-        document.getElementById('drops').textContent = status.bridge_drops ?? '—';
-        document.getElementById('gaps').textContent = status.bridge_gaps ?? '—';
-        document.getElementById('readers').textContent = status.bridge_readers ?? '—';
-        document.getElementById('reader-queue-depth').textContent = status.bridge_reader_queue_depth_chunks ?? '—';
-        document.getElementById('slow-readers').textContent = status.bridge_slow_readers_disconnected ?? '—';
-        document.getElementById('recorder-bound').textContent = duration(status.native_timing_ms.recorder_bound);
-        document.getElementById('verified-window').textContent = duration(status.native_timing_ms.first_verified_window);
-        document.getElementById('publisher-connected').textContent = duration(status.native_timing_ms.publisher_connected);
-        showStartup(status.startup, status.recent_startups);
-        heard.disabled = status.state !== 'live' || typeof status.startup?.request_to_ma_pcm_ms !== 'number';
-        issue.disabled = !status.startup;
-    } catch {
-        showProgram(null);
-        document.getElementById('state').textContent = 'Capture status is unavailable.';
-        document.getElementById('next-action').textContent = 'Reopen Family Room TV audio from Music Assistant if this persists.';
-        heard.disabled = true;
-        issue.disabled = true;
-    }
-    setTimeout(update, 2000);
-}
-update();"""
+        def literal(value):
+            return re.sub(r"([&<>!\\`*_[\]{}()#+\-|])", r"\\\1", " ".join(str(value).split()))
+
+        lines = [snapshot["message"], snapshot["next_action"]]
+        if program.get("title"):
+            lines.append("**Program** · " + literal(program["title"]))
+            if program.get("subtitle"):
+                lines.append(literal(program["subtitle"]))
+        if snapshot["sample_age_s"] is not None:
+            lines.append(f"**Status sampled** · {snapshot['sample_age_s']} s ago")
+        entries = [ConfigEntry(key="fire_tv_diagnostics_heading", type=ConfigEntryType.DIVIDER,
+                               label="Family Room TV audio"),
+                   label("fire_tv_diagnostics_status", "\n\n".join(lines)),
+                   action(REFRESH_DIAGNOSTICS, "Refresh diagnostics")]
+
+        timings = (
+            ("TV start reply", startup.get("request_to_capture_start_reply_ms")),
+            ("Time awaiting TV approval", startup.get("approval_wait_ms")),
+            ("First verified bridge frame", startup.get("request_to_first_bridge_pcm_ms")),
+            ("Bridge readiness to Music Assistant observation", startup.get("bridge_to_ma_observation_ms")),
+            ("Verified bridge audio reported", startup.get("request_to_verified_audio_ms")
+             if startup.get("request_to_first_bridge_pcm_ms") is None else None),
+            ("First audio at Music Assistant", startup.get("request_to_ma_pcm_ms")),
+            ("Recorder bound", native["recorder_bound"]),
+            ("First qualifying audio window", native["first_verified_window"]),
+            ("Publisher connected", native["publisher_connected"]),
+        )
+        if any(value is not None for _, value in timings):
+            entries.append(label("fire_tv_diagnostics_timing", "**Playback check**\n\n" + "\n".join(
+                f"- {name} · {duration(value)}" for name, value in timings if value is not None)))
+        counters = (
+            ("Playback app", snapshot["app"]),
+            ("Qualifying audio level (PCM RMS)" if snapshot["qualification_level"] else "Capture level (PCM RMS)",
+             snapshot["capture_rms"]),
+            ("Bridge frames", snapshot["bridge_frames"]), ("Sequence gaps", snapshot["bridge_gaps"]),
+            ("Queue drops", snapshot["bridge_drops"]), ("Bridge readers", snapshot["bridge_readers"]),
+            ("Deepest reader queue (chunks)", snapshot["bridge_reader_queue_depth_chunks"]),
+            ("Slow readers disconnected", snapshot["bridge_slow_readers_disconnected"]),
+        )
+        if any(value is not None for _, value in counters):
+            entries.append(label("fire_tv_diagnostics_metrics", "**Capture metrics**\n\n" + "\n".join(
+                f"- {name} · {literal(value)}" for name, value in counters if value is not None)))
+        if snapshot["state"] == "live" and "request_to_ma_pcm_ms" in startup:
+            entries.extend(action(key, title) for key, title in LISTENING_ACTIONS.items())
+        if startup.get("listening_result"):
+            entries.append(label("fire_tv_diagnostics_listening", startup["listening_result"]))
+        if snapshot["recent_startups"]:
+            summaries = []
+            for attempt in snapshot["recent_startups"]:
+                summary = (f"- {literal(attempt['started_at'])} · {attempt['outcome'].replace('_', ' ').title()}"
+                           f" · Bridge {duration(attempt.get('request_to_first_bridge_pcm_ms'))}"
+                           f" · Approval {duration(attempt.get('approval_wait_ms'))}"
+                           f" · MA audio {duration(attempt.get('request_to_ma_pcm_ms'))}")
+                summaries.append(summary)
+            entries.append(label("fire_tv_diagnostics_history", "**Recent attempts**\n\n" + "\n".join(summaries)))
+        return entries
+
+    def diagnostic_snapshot(self):
+        lease = self._pilot
+        status = self._last_state
+        recent = list(self._startup_history)
+        state = status.get("state") or "failed"
+        sample_age = None if self._last_state_at is None else (
+            asyncio.get_running_loop().time() - self._last_state_at
+        )
+        program = status.get("program")
+        if (state != "live" or sample_age is None or not isinstance(program, dict)
+                or type(program.get("valid_for_seconds")) not in (int, float)
+                or not 0 <= sample_age < program["valid_for_seconds"]):
+            program = None
+        return {
+            "state": state, "message": MESSAGES.get(state, MESSAGES["failed"]),
+            "app": status.get("source_package"),
+            "program": program,
+            "capture_rms": status.get("qualifying_window_rms") if status.get("qualifying_window_rms") is not None
+            else status.get("window_rms"),
+            "qualification_level": status.get("qualifying_window_rms") is not None,
+            "bridge_frames": status.get("bridge_frames"), "bridge_drops": status.get("bridge_queue_drops"),
+            "bridge_gaps": status.get("bridge_sequence_gaps"), "bridge_readers": status.get("bridge_readers"),
+            "bridge_reader_queue_depth_chunks": status.get("bridge_reader_queue_depth_chunks"),
+            "bridge_slow_readers_disconnected": status.get("bridge_slow_readers_disconnected"),
+            "next_action": REASON_ACTIONS.get(
+                status.get("reason"), NEXT_ACTIONS.get(state, NEXT_ACTIONS["failed"])
+            ),
+            "sample_age_s": round(sample_age) if sample_age is not None else None,
+            "bridge_frame_age_s": status.get("bridge_sample_age_seconds"),
+            "native_timing_ms": {key: status.get("native_" + key + "_ms") for key in (
+                "recorder_bound", "first_verified_window", "publisher_connected",
+            )},
+            "startup": lease.timing if lease is not None else (recent[0] if recent else None),
+            "recent_startups": recent,
+        }
