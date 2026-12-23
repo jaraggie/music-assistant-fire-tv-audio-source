@@ -24,23 +24,39 @@ if TYPE_CHECKING:
 DOMAIN = "fire_tv_audio_source"
 FAMILY = "media_player.family_room_tv_session"
 CONNECTED_SOURCES = "connected_sources"
+ADVERTISED_DEVICE_NAME = "advertised_device_name"
+PLAYER_NAME = "player_name"
+PLAYER_NAME_WITH_FEED = "player_name_firetv_feed"
 SOURCE_PREFIX = "fire_tv:"
 READER_BASE = "http://127.0.0.1:8099"
 SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
 SOURCE_ENTITY = re.compile(r"media_player\.[a-z0-9_]+\Z")
 
 
-def connected_sources_entry(choices: dict[str, str], saved: Any) -> ConfigEntry:
+def connected_sources_entry(choices: list[ConfigValueOption], saved: Any) -> ConfigEntry:
     """Offer Fire TV capture sources in the native multi-select."""
     if not choices:
         return ConfigEntry(key=CONNECTED_SOURCES, type=ConfigEntryType.LABEL,
                            label="No Fire TV capture sources are available in Home Assistant.")
-    selected = [source for source in choices if not isinstance(saved, list) or source in saved]
+    enabled = [option.value for option in choices if not option.disabled]
+    selected = [source for source in enabled if not isinstance(saved, list) or source in saved]
     return ConfigEntry(
         key=CONNECTED_SOURCES, type=ConfigEntryType.STRING, label="Connected players",
-        description="Fire TVs that can supply audio in Live sources. Choose the listening output in Music Assistant.",
-        value=selected, default_value=list(choices), multi_value=True, required=False,
-        options=[ConfigValueOption(source, title=name) for source, name in choices.items()],
+        description="Choose Fire TV feeds to list in Live sources.",
+        value=selected, default_value=enabled, multi_value=True, required=False,
+        options=choices,
+    )
+
+
+def advertised_device_name_entry(saved: Any) -> ConfigEntry:
+    return ConfigEntry(
+        key=ADVERTISED_DEVICE_NAME, type=ConfigEntryType.STRING, label="Advertised device name",
+        value=PLAYER_NAME if saved == PLAYER_NAME else PLAYER_NAME_WITH_FEED,
+        default_value=PLAYER_NAME_WITH_FEED,
+        options=[
+            ConfigValueOption(PLAYER_NAME_WITH_FEED, title="Player Name | FireTV Feed"),
+            ConfigValueOption(PLAYER_NAME, title="Player Name"),
+        ],
     )
 
 
@@ -49,13 +65,15 @@ def source_name(state: dict[str, Any], source: str) -> str:
     return str(attributes.get("friendly_name") or source)
 
 
-async def eligible_source_states(mass: MusicAssistant, pilot: bool) -> dict[str, dict[str, Any]]:
-    """Read capture-enabled session entities independently of Music Assistant outputs."""
+async def fire_tv_source_catalog(
+    mass: MusicAssistant, pilot: bool
+) -> dict[str, tuple[dict[str, Any], bool]]:
+    """Discover Fire TV sessions and evaluate their capture configuration."""
     hass = mass.get_provider("hass")
     if hass is None:
         raise ProviderUnavailableError("Home Assistant provider is unavailable")
     states = await hass.get_states(domains=["media_player"])
-    eligible = {}
+    catalog = {}
     for state in states:
         entity_id = state.get("entity_id")
         if not isinstance(entity_id, str) or not SOURCE_ENTITY.fullmatch(entity_id):
@@ -65,19 +83,25 @@ async def eligible_source_states(mass: MusicAssistant, pilot: bool) -> dict[str,
             enabled = entity_id == FAMILY and attributes.get("audio_pilot_enabled") is True
         else:
             enabled = isinstance(attributes.get("audio_sharing"), dict) and not attributes.get("audio_sharing_error")
-        if enabled:
-            eligible[entity_id] = state
-    return eligible
+        fire_tv_session = (
+            attributes.get("session_player_version") is not None
+            and attributes.get("player_entity_id") == entity_id
+        )
+        if fire_tv_session or enabled:
+            catalog[entity_id] = (state, bool(enabled))
+    return catalog
 
 
-async def connected_source_options(mass: MusicAssistant, pilot: bool) -> dict[str, str]:
-    if pilot:
-        return {FAMILY: "Family Room TV"}
+async def connected_source_options(mass: MusicAssistant, pilot: bool) -> list[ConfigValueOption]:
     try:
-        states = await eligible_source_states(mass, pilot=False)
+        catalog = await fire_tv_source_catalog(mass, pilot)
     except (ProviderUnavailableError, TimeoutError):
-        return {}
-    return {source: source_name(state, source) for source, state in sorted(states.items())}
+        return []
+    return [
+        ConfigValueOption(source, title=source_name(state, source), disabled=not enabled,
+                          disabled_reason=None if enabled else "Capture is not enabled for this Fire TV.")
+        for source, (state, enabled) in sorted(catalog.items())
+    ]
 
 
 def source_item_id(source_entity: str) -> str:
@@ -132,6 +156,7 @@ class FireTvAudioSourceProvider(PluginProvider):
                         label="Use the Family Room capture pilot", default_value=False),
             connected_sources_entry(await connected_source_options(self.mass, self._pilot_mode),
                                     self.get_config_value(CONNECTED_SOURCES)),
+            advertised_device_name_entry(self.get_config_value(ADVERTISED_DEVICE_NAME)),
         )
 
     def _hass_provider(self):
@@ -142,10 +167,17 @@ class FireTvAudioSourceProvider(PluginProvider):
 
     async def _source_states(self) -> dict[str, dict[str, Any]]:
         """Read source state without calling a service or opening consent."""
-        states = await eligible_source_states(self.mass, self._pilot_mode)
+        catalog = await fire_tv_source_catalog(self.mass, self._pilot_mode)
         saved = self.get_config_value(CONNECTED_SOURCES)
-        return {source: state for source, state in states.items()
-                if state.get("state") != "unavailable" and (not isinstance(saved, list) or source in saved)}
+        return {source: state for source, (state, enabled) in catalog.items()
+                if enabled and state.get("state") != "unavailable"
+                and (not isinstance(saved, list) or source in saved)}
+
+    def _advertised_source_name(self, state: dict[str, Any], source: str) -> str:
+        name = source_name(state, source)
+        if self.get_config_value(ADVERTISED_DEVICE_NAME) == PLAYER_NAME:
+            return name
+        return f"{name} | FireTV Feed"
 
     async def _source_state(self, source: str) -> dict[str, Any]:
         state = (await self._source_states()).get(source)
@@ -163,7 +195,7 @@ class FireTvAudioSourceProvider(PluginProvider):
                 AudioSource(
                     item_id=item_id,
                     provider=self.instance_id,
-                    name=source_name(state, source),
+                    name=self._advertised_source_name(state, source),
                     provider_mappings={
                         ProviderMapping(
                             item_id=item_id,
@@ -201,7 +233,7 @@ class FireTvAudioSourceProvider(PluginProvider):
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.HTTP,
             path=READER_BASE + path,
-            stream_metadata=StreamMetadata(title=source_name(state, source)),
+            stream_metadata=StreamMetadata(title=self._advertised_source_name(state, source)),
         )
 
     @staticmethod
