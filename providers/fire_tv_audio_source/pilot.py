@@ -11,31 +11,24 @@ from time import monotonic
 from uuid import uuid4
 
 from aiohttp import ClientError, ClientTimeout
-from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user, has_scope
-from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
-from music_assistant_models.auth import Scope
-from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry
+from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType, StreamType
 from music_assistant_models.errors import (
     ActionUnavailable,
-    InsufficientPermissions,
     MediaNotFoundError,
     ProviderUnavailableError,
 )
 from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from . import FireTvAudioSourceProvider, READER_BASE, SOURCE_PREFIX
+from . import FAMILY, FireTvAudioSourceProvider, READER_BASE, SOURCE_PREFIX
 
-FAMILY = "media_player.family_room_tv_session"
 ITEM = SOURCE_PREFIX + FAMILY
 START_TIMEOUT = 125
 APP_CHANGE_TIMEOUT = 18
 LIVE_SAMPLE_INTERVAL = 5
 STARTUP_HISTORY = 16
 REFRESH_DIAGNOSTICS = "refresh_fire_tv_diagnostics"
-PLAY_DEFAULT_PLAYERS = "play_fire_tv_on_default_players"
-MAX_DEFAULT_OUTPUTS = 2
 LISTENING_ACTIONS = {
     "fire_tv_matching_audio": "Matching audio reported",
     "fire_tv_audio_issue": "Audio issue reported",
@@ -103,6 +96,8 @@ class Selection:
 
 
 class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
+    _pilot_mode = True
+
     def __init__(self, *args):
         super().__init__(*args)
         self._pilot: Selection | None = None
@@ -115,14 +110,6 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
     def _remember_status(self, status):
         self._last_state = status
         self._last_state_at = asyncio.get_running_loop().time()
-
-    async def _source_states(self):
-        states = await self._hass_provider().get_states(domains=["media_player"])
-        return {
-            FAMILY: state for state in states
-            if state.get("entity_id") == FAMILY and state.get("state") != "unavailable"
-            and (state.get("attributes") or {}).get("audio_pilot_enabled") is True
-        }
 
     async def get_audio_sources(self):
         sources = await super().get_audio_sources()
@@ -339,17 +326,11 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
             self._remember_status(status)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        base = await super().get_config_entries()
-        play = ConfigEntry(key=PLAY_DEFAULT_PLAYERS, type=ConfigEntryType.ACTION,
-                           label="Play on default players", action=PLAY_DEFAULT_PLAYERS,
-                           action_label="Play on default players", depends_on=CONF_CONNECTED_PLAYERS)
-        return (*base, play, *self._diagnostic_entries())
+        return (*await super().get_config_entries(), *self._diagnostic_entries())
 
-    async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...] | ConfigActionResult:
+    async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...]:
         if action == REFRESH_DIAGNOSTICS:
             return await self.get_config_entries()
-        if action == PLAY_DEFAULT_PLAYERS:
-            return await self._play_on_default_players()
         if action not in LISTENING_ACTIONS:
             raise ActionUnavailable("Unknown Fire TV audio configuration action")
         lease = self._pilot
@@ -358,50 +339,6 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
             raise ActionUnavailable("Start a Family Room TV share and wait for audio first")
         lease.timing["listening_result"] = LISTENING_ACTIONS[action]
         return await self.get_config_entries()
-
-    async def _play_on_default_players(self) -> ConfigActionResult:
-        user = get_current_user()
-        if user is None or not has_scope(user, Scope.PLAYERS_CONTROL):
-            raise InsufficientPermissions("Player control permission is required to start a share")
-        saved = self.get_config_value(CONF_CONNECTED_PLAYERS)
-        if not isinstance(saved, list) or not saved:
-            raise ActionUnavailable("Save at least one connected player first")
-        await self._source_state(FAMILY)
-        controller = self.mass.players
-        players = {}
-        for player_id in saved:
-            if not isinstance(player_id, str) or not player_id:
-                raise ActionUnavailable("Reconfigure the connected players before sharing")
-            player = controller.get_player(player_id, raise_unavailable=True)
-            if player is None:
-                raise ActionUnavailable("A connected player is unavailable. Reconfigure the defaults before sharing.")
-            controller.check_player_access(player.player_id)
-            if player.synced_to or player.active_group:
-                raise ActionUnavailable(f"{player.name} is already grouped. Choose that group in Connected players.")
-            players[player.player_id] = player
-        if len(players) > MAX_DEFAULT_OUTPUTS:
-            raise ActionUnavailable("Choose up to two independent players or select an existing group")
-        for player in players.values():
-            members = set(player.group_members or ()) | set(player.static_group_members or ())
-            members.discard(player.player_id)
-            if members.intersection(players):
-                raise ActionUnavailable(f"Choose {player.name} or its individual players in Connected players")
-
-        source = f"{self.instance_id}://audio_source/{ITEM}"
-        results = await asyncio.gather(*(controller.select_source(player_id, source) for player_id in players),
-                                       return_exceptions=True)
-        requested, unavailable = [], []
-        for player, result in zip(players.values(), results, strict=True):
-            if isinstance(result, BaseException):
-                unavailable.append(player.name)
-            else:
-                requested.append(player.name)
-        if not requested:
-            raise ActionUnavailable("Music Assistant could not request playback on the connected players")
-        message = "Playback requested on " + ", ".join(requested) + "."
-        if unavailable:
-            message += " Music Assistant could not start " + ", ".join(unavailable) + "."
-        return ConfigActionResult(message=message)
 
     def _diagnostic_entries(self) -> list[ConfigEntry]:
         snapshot = self.diagnostic_snapshot()

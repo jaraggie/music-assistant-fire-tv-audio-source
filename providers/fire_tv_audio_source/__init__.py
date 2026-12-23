@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import re
 from typing import TYPE_CHECKING, Any
 
-from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, create_connected_players_entry
 from music_assistant.models.plugin import PluginProvider
-from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType, ProviderFeature, StreamType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import AudioSource, ProviderMapping
 from music_assistant_models.media_items.audio_format import AudioFormat
@@ -23,19 +22,62 @@ if TYPE_CHECKING:
 
 
 DOMAIN = "fire_tv_audio_source"
+FAMILY = "media_player.family_room_tv_session"
+CONNECTED_SOURCES = "connected_sources"
 SOURCE_PREFIX = "fire_tv:"
 READER_BASE = "http://127.0.0.1:8099"
 SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
 SOURCE_ENTITY = re.compile(r"media_player\.[a-z0-9_]+\Z")
 
 
-def connected_players_entry(mass: MusicAssistant, selected: Any):
-    """Use the native multi-select and retain saved players that are temporarily offline."""
-    entry = create_connected_players_entry(mass, list(selected) if isinstance(selected, list) else [])
-    return replace(
-        entry, label="Connected players",
-        description="Saved outputs for Play on default players. Choose up to two independent players or an existing Music Assistant group.",
+def connected_sources_entry(choices: dict[str, str], saved: Any) -> ConfigEntry:
+    """Offer Fire TV capture sources in the native multi-select."""
+    if not choices:
+        return ConfigEntry(key=CONNECTED_SOURCES, type=ConfigEntryType.LABEL,
+                           label="No Fire TV capture sources are available in Home Assistant.")
+    selected = [source for source in choices if not isinstance(saved, list) or source in saved]
+    return ConfigEntry(
+        key=CONNECTED_SOURCES, type=ConfigEntryType.STRING, label="Connected players",
+        description="Fire TVs that can supply audio in Live sources. Choose the listening output in Music Assistant.",
+        value=selected, default_value=list(choices), multi_value=True, required=False,
+        options=[ConfigValueOption(source, title=name) for source, name in choices.items()],
     )
+
+
+def source_name(state: dict[str, Any], source: str) -> str:
+    attributes = state.get("attributes") or {}
+    return str(attributes.get("friendly_name") or source)
+
+
+async def eligible_source_states(mass: MusicAssistant, pilot: bool) -> dict[str, dict[str, Any]]:
+    """Read capture-enabled session entities independently of Music Assistant outputs."""
+    hass = mass.get_provider("hass")
+    if hass is None:
+        raise ProviderUnavailableError("Home Assistant provider is unavailable")
+    states = await hass.get_states(domains=["media_player"])
+    eligible = {}
+    for state in states:
+        entity_id = state.get("entity_id")
+        if not isinstance(entity_id, str) or not SOURCE_ENTITY.fullmatch(entity_id):
+            continue
+        attributes = state.get("attributes") or {}
+        if pilot:
+            enabled = entity_id == FAMILY and attributes.get("audio_pilot_enabled") is True
+        else:
+            enabled = isinstance(attributes.get("audio_sharing"), dict) and not attributes.get("audio_sharing_error")
+        if enabled:
+            eligible[entity_id] = state
+    return eligible
+
+
+async def connected_source_options(mass: MusicAssistant, pilot: bool) -> dict[str, str]:
+    if pilot:
+        return {FAMILY: "Family Room TV"}
+    try:
+        states = await eligible_source_states(mass, pilot=False)
+    except (ProviderUnavailableError, TimeoutError):
+        return {}
+    return {source: source_name(state, source) for source, state in sorted(states.items())}
 
 
 def source_item_id(source_entity: str) -> str:
@@ -74,6 +116,8 @@ async def setup(
 class FireTvAudioSourceProvider(PluginProvider):
     """One MA source item per explicitly enabled Fire TV."""
 
+    _pilot_mode = False
+
     def __init__(self, *args: Any) -> None:
         super().__init__(*args)
         self._selection_lock = asyncio.Lock()
@@ -83,13 +127,11 @@ class FireTvAudioSourceProvider(PluginProvider):
 
     async def get_config_entries(self) -> tuple[Any, ...]:
         """The source catalog comes from HA integration state, not provider secrets."""
-        from music_assistant_models.config_entries import ConfigEntry
-        from music_assistant_models.enums import ConfigEntryType
-
         return (
             ConfigEntry(key="family_room_pilot", type=ConfigEntryType.BOOLEAN,
                         label="Use the Family Room capture pilot", default_value=False),
-            connected_players_entry(self.mass, self.get_config_value(CONF_CONNECTED_PLAYERS)),
+            connected_sources_entry(await connected_source_options(self.mass, self._pilot_mode),
+                                    self.get_config_value(CONNECTED_SOURCES)),
         )
 
     def _hass_provider(self):
@@ -100,40 +142,16 @@ class FireTvAudioSourceProvider(PluginProvider):
 
     async def _source_states(self) -> dict[str, dict[str, Any]]:
         """Read source state without calling a service or opening consent."""
-        states = await self._hass_provider().get_states(domains=["media_player"])
-        result: dict[str, dict[str, Any]] = {}
-        for state in states:
-            entity_id = state.get("entity_id")
-            attributes = state.get("attributes") or {}
-            sharing = attributes.get("audio_sharing")
-            if (
-                not isinstance(entity_id, str)
-                or not SOURCE_ENTITY.fullmatch(entity_id)
-                or not isinstance(sharing, dict)
-                or attributes.get("audio_sharing_error")
-                or state.get("state") == "unavailable"
-            ):
-                continue
-            result[entity_id] = state
-        logger = getattr(self, "logger", None)
-        if logger:
-            logger.info(
-                "Fire TV source discovery inspected %d media players and found %s",
-                len(states),
-                sorted(result),
-            )
-        return result
+        states = await eligible_source_states(self.mass, self._pilot_mode)
+        saved = self.get_config_value(CONNECTED_SOURCES)
+        return {source: state for source, state in states.items()
+                if state.get("state") != "unavailable" and (not isinstance(saved, list) or source in saved)}
 
     async def _source_state(self, source: str) -> dict[str, Any]:
         state = (await self._source_states()).get(source)
         if state is None:
             raise MediaNotFoundError("Fire TV audio source is disabled or unavailable")
         return state
-
-    @staticmethod
-    def _source_name(state: dict[str, Any], source: str) -> str:
-        attributes = state.get("attributes") or {}
-        return str(attributes.get("friendly_name") or source)
 
     async def get_audio_sources(self) -> list[AudioSource]:
         """List only enabled, available Fire TV sources."""
@@ -145,7 +163,7 @@ class FireTvAudioSourceProvider(PluginProvider):
                 AudioSource(
                     item_id=item_id,
                     provider=self.instance_id,
-                    name=self._source_name(state, source),
+                    name=source_name(state, source),
                     provider_mappings={
                         ProviderMapping(
                             item_id=item_id,
@@ -183,7 +201,7 @@ class FireTvAudioSourceProvider(PluginProvider):
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.HTTP,
             path=READER_BASE + path,
-            stream_metadata=StreamMetadata(title=self._source_name(state, source)),
+            stream_metadata=StreamMetadata(title=source_name(state, source)),
         )
 
     @staticmethod
