@@ -9,5 +9,6 @@
   "documentation": "https://github.com/jaraggie/music-assistant-fire-tv-audio-source",
   "multi_instance": false,
   "depends_on": "hass",
+  "page": {"label": "Family Room TV audio", "scope": "library.read", "icon": "mdi-television-speaker"},
   "requirements": []
 }

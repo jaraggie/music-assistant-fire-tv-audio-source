@@ -28,14 +28,14 @@ SOURCE_ENTITY = re.compile(r"media_player\.[a-z0-9_]+\Z")
 
 
 def source_item_id(source_entity: str) -> str:
-    """Return the stable MA item ID for one HA source entity."""
+    """Return the stable MA item id for one HA source entity."""
     if not SOURCE_ENTITY.fullmatch(source_entity):
         raise ValueError("invalid_fire_tv_source_entity")
     return SOURCE_PREFIX + source_entity
 
 
 def source_entity(item_id: str) -> str:
-    """Resolve an MA item ID without accepting arbitrary URLs or entities."""
+    """Resolve an MA item id without accepting arbitrary URLs or entities."""
     if not isinstance(item_id, str) or not item_id.startswith(SOURCE_PREFIX):
         raise MediaNotFoundError("Unknown Fire TV audio source")
     value = item_id.removeprefix(SOURCE_PREFIX)
@@ -53,6 +53,10 @@ async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> ProviderInstanceType:
     """Initialize the provider."""
+    if config.get_value("family_room_pilot") is True:
+        from .pilot import FamilyRoomPilotProvider
+
+        return FamilyRoomPilotProvider(mass, manifest, config, SUPPORTED_FEATURES)
     return FireTvAudioSourceProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
@@ -67,8 +71,12 @@ class FireTvAudioSourceProvider(PluginProvider):
         self._owns_activation = False
 
     async def get_config_entries(self) -> tuple[Any, ...]:
-        """The source catalog comes from HA state, not provider secrets."""
-        return ()
+        """The source catalog comes from HA integration state, not provider secrets."""
+        from music_assistant_models.config_entries import ConfigEntry
+        from music_assistant_models.enums import ConfigEntryType
+
+        return (ConfigEntry(key="family_room_pilot", type=ConfigEntryType.BOOLEAN,
+                            label="Use the Family Room capture pilot", default_value=False),)
 
     def _hass_provider(self):
         provider = self.mass.get_provider("hass")
