@@ -429,6 +429,13 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
         def literal(value):
             return re.sub(r"([&<>!\\`*_[\]{}()#+\-|])", r"\\\1", " ".join(str(value).split()))
 
+        def timeline(heading, events):
+            measured = sorted(((name, value) for name, value in events if type(value) in (int, float)),
+                              key=lambda event: event[1])
+            if not measured:
+                return []
+            return ["", f"**{heading}**", "", *[f"- {duration(value)} · {name}" for name, value in measured]]
+
         lines = [f"**Request** · {snapshot['activity']}", snapshot["message"], snapshot["next_action"]]
         if program.get("title"):
             lines.append("**Program** · " + literal(program["title"]))
@@ -445,20 +452,23 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
         elapsed = startup.get("failure_elapsed_ms", startup.get("elapsed_ms"))
         observed_approval = startup.get("approval_observed_ms")
         approval_pending = snapshot["state"] == "awaiting_confirmation"
-        timings = (
+        request_events = [
             ("Music Assistant opened the stream", startup.get("request_to_stream_claim_ms")),
             ("TV start reply", startup.get("request_to_capture_start_reply_ms")),
-            ("Time awaiting TV approval", startup.get("approval_wait_ms")),
             ("First verified bridge frame", startup.get("request_to_first_bridge_pcm_ms")),
-            ("Bridge readiness to Music Assistant observation", startup.get("bridge_to_ma_observation_ms")),
-            ("Verified bridge audio reported", startup.get("request_to_verified_audio_ms")
-             if startup.get("request_to_first_bridge_pcm_ms") is None else None),
+            ("Music Assistant observed verified bridge audio", startup.get("request_to_verified_audio_ms")),
             ("First audio at Music Assistant", startup.get("request_to_ma_pcm_ms")),
             ("Music Assistant first showed the output playing", startup.get("output_playing_ms")),
+        ]
+        tv_events = (
             ("Recorder bound", native["recorder_bound"]),
             ("First qualifying audio window", native["first_verified_window"]),
             ("Publisher connected", native["publisher_connected"]),
         )
+        intervals = [
+            ("Time awaiting TV approval", startup.get("approval_wait_ms")),
+            ("Bridge readiness to Music Assistant observation", startup.get("bridge_to_ma_observation_ms")),
+        ]
         if startup:
             timing_lines = []
             if startup.get("outputs"):
@@ -467,12 +477,12 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
                 age = snapshot["pending_elapsed_ms"]
                 timing_lines.append(f"- Time since share request · {duration(age)}")
                 if approval_pending and isinstance(observed_approval, int):
-                    timing_lines.append(f"- Waiting for approval since first observed · {duration(age - observed_approval)}")
+                    intervals.append(("Waiting for approval since first observed", age - observed_approval))
             elif (startup["outcome"] in {"failed", "timed_out", "canceled"}
                   and isinstance(observed_approval, int) and isinstance(elapsed, int)):
-                timing_lines.append(f"- Observed approval wait before this request ended · {duration(elapsed - observed_approval)}")
+                intervals.append(("Observed approval wait before this request ended", elapsed - observed_approval))
             if stage and (startup["outcome"] in {"failed", "timed_out"} or startup.get("failure_stage")):
-                timing_lines.append(f"- Stopped at {stage} · {duration(elapsed)} after the share request")
+                request_events.append((f"Stopped at {stage}", elapsed))
             reason = startup.get("failure_reason")
             if reason == "record_audio_permission_denied":
                 timing_lines.append("- TV audio permission · Denied")
@@ -482,7 +492,6 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
                 timing_lines.append("- TV capture approval · Waiting for Start now")
             else:
                 timing_lines.append("- TV audio permission · Unverified for this request")
-            timing_lines.extend(f"- {name} · {duration(value)}" for name, value in timings if value is not None)
             if "request_to_verified_audio_ms" in startup and "request_to_ma_pcm_ms" not in startup:
                 timing_lines.append("- Bridge audio verified · Waiting for Music Assistant to receive PCM"
                                     if snapshot["pending_elapsed_ms"] is not None else
@@ -491,6 +500,11 @@ class FamilyRoomPilotProvider(FireTvAudioSourceProvider):
                 timing_lines.append("- Fresh TV audio at the bridge · Unverified")
             if "output_playing_ms" not in startup:
                 timing_lines.append("- Output playback with audio · Unverified")
+            timing_lines.extend(timeline("Elapsed since share request", request_events))
+            timing_lines.extend(timeline("Elapsed on TV since capture command", tv_events))
+            interval_lines = [f"- {name} · {duration(value)}" for name, value in intervals if value is not None]
+            if interval_lines:
+                timing_lines.extend(["", "**Time between stages**", "", *interval_lines])
             if timing_lines:
                 entries.append(label("fire_tv_diagnostics_timing", "**Playback check**\n\n" + "\n".join(timing_lines)))
         counters = (
