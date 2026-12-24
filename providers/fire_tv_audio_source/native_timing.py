@@ -13,6 +13,7 @@ from math import isfinite, sqrt
 from statistics import median
 from sys import byteorder
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sendspin.buffer_feedback import BufferFeedback
@@ -22,6 +23,9 @@ from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import ActionUnavailable
 
 from . import FAMILY, NATIVE_TIMING_ONLY
+
+if TYPE_CHECKING:
+    from music_assistant.providers.sendspin.player import SendspinPlayer
 
 FAMILY_FEED_NAME = "Family Room TV | FireTV Feed"
 REFRESH = "sample_native_fire_tv_timing"
@@ -222,6 +226,7 @@ class LivePath:
     bridge: object
     playback: object
     stream: object
+    output: SendspinPlayer
     output_name: str
 
     @property
@@ -432,7 +437,8 @@ class NativeTimingProvider(PluginProvider):
             if playback._announcement is not None:
                 lines.append("Delay measurement · Wait for the announcement to finish")
                 return None, lines
-            return LivePath(source, source.generation, bridge, playback, stream, output.name), lines
+            return LivePath(source=source, generation=source.generation, bridge=bridge,
+                            playback=playback, stream=stream, output=output, output_name=output.name), lines
         except (AttributeError, TypeError, IndexError):
             # These read-only internals are version-dependent. Unsupported server builds
             # should leave timing unavailable and continue regular Sendspin playback.
