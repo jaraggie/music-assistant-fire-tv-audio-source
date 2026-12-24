@@ -508,6 +508,15 @@ class NativeTimingProvider(PluginProvider):
             drift_actions = [(STOP_DRIFT, "Stop drift monitoring"), (REFRESH_DRIFT, "Refresh drift status")]
         elif path is not None:
             drift_actions = [(START_DRIFT, "Start drift monitoring")]
+        correction_entries: tuple[ConfigEntry, ...] = ()
+        feedback = self._feedback
+        if feedback is not None and path is not None and feedback.path.identity == path.identity:
+            correction_entries = (ConfigEntry(
+                key="native_buffer_correction_state", type=ConfigEntryType.LABEL,
+                label=(f"{feedback.reason}\n\n"
+                       f"**Input buffer target** · {feedback.bridge.target_ms} ms\n\n"
+                       f"**Minimum input buffer target** · {feedback.bridge.min_target_ms} ms"),
+            ),)
         return (
             ConfigEntry(key=NATIVE_TIMING_ONLY, type=ConfigEntryType.BOOLEAN,
                         label="Native Sendspin diagnostics only", default_value=True, hidden=True),
@@ -517,8 +526,7 @@ class NativeTimingProvider(PluginProvider):
             ConfigEntry(key=ENABLE_BUFFER_CORRECTION, type=ConfigEntryType.BOOLEAN,
                         label="Automatic buffer correction", default_value=False,
                         description="Allow measured corrections during a manually started drift check."),
-            *((ConfigEntry(key="native_buffer_correction_state", type=ConfigEntryType.LABEL,
-                           label=self._feedback.reason),) if self._feedback else ()),
+            *correction_entries,
             ConfigEntry(key="native_feed_heading", type=ConfigEntryType.DIVIDER,
                         label="Family Room TV feed diagnostics"),
             ConfigEntry(key="native_feed_status", type=ConfigEntryType.LABEL,
@@ -613,7 +621,11 @@ class NativeTimingProvider(PluginProvider):
                         return
                     monitor.observe(delay, monotonic())
                     if feedback is not None:
+                        previous_reason = feedback.reason
                         feedback.observe(delay, monitor.baseline_us, monitor.confirmed_shift_us())
+                        if feedback.reason != previous_reason:
+                            self.logger.info("Fire TV buffer target %d ms. %s",
+                                             feedback.bridge.target_ms, feedback.reason)
                     await asyncio.sleep(max(0.0, started + DRIFT_INTERVAL_SECONDS - monotonic()))
         except TimeoutError:
             monitor.outcome = "Monitoring completed."
@@ -626,7 +638,11 @@ class NativeTimingProvider(PluginProvider):
         finally:
             if feedback is not None:
                 if path.source.generation == path.generation and path.source.bridge is feedback.bridge:
+                    previous_target = feedback.bridge.target_ms
                     feedback.bridge.restore_target()
+                    if feedback.bridge.target_ms != previous_target:
+                        self.logger.info("Fire TV monitoring ended. Restored input buffer target to %d ms.",
+                                         feedback.bridge.target_ms)
                 self._feedback = None
             self._drift_task = None
 
