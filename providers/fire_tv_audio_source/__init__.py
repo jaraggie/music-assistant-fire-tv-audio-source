@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 DOMAIN = "fire_tv_audio_source"
 FAMILY = "media_player.family_room_tv_session"
+NATIVE_TIMING_ONLY = "native_timing_only"
 CONNECTED_SOURCES = "connected_sources"
 ADVERTISED_DEVICE_NAME = "advertised_device_name"
 PLAYER_NAME = "player_name"
@@ -130,6 +131,10 @@ async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> ProviderInstanceType:
     """Initialize the provider."""
+    if config.get_value(NATIVE_TIMING_ONLY) is True:
+        from .native_timing import NativeTimingProvider
+
+        return NativeTimingProvider(mass, manifest, config, set())
     if config.get_value("family_room_pilot") is True:
         from .pilot import FamilyRoomPilotProvider
 
