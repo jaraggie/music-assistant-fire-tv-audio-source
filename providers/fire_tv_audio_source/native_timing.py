@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from array import array
 from collections import deque
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from math import isfinite, sqrt
+from statistics import median
 from sys import byteorder
 from time import monotonic
 
@@ -21,11 +24,20 @@ from . import FAMILY, NATIVE_TIMING_ONLY
 FAMILY_FEED_NAME = "Family Room TV | FireTV Feed"
 REFRESH = "sample_native_fire_tv_timing"
 REFRESH_DIAGNOSTICS = "refresh_native_fire_tv_diagnostics"
+START_DRIFT = "start_fire_tv_drift_monitor"
+STOP_DRIFT = "stop_fire_tv_drift_monitor"
+REFRESH_DRIFT = "refresh_fire_tv_drift_monitor"
 WINDOW_BINS = 36
 STEP_US = 5_000
 BIN_US = 2 * STEP_US
 MAX_DELAY_US = 3_000_000
 TV_STATUS_MAX_AGE = 15
+DRIFT_INTERVAL_SECONDS = 10
+DRIFT_DURATION_SECONDS = 300
+DRIFT_THRESHOLD_US = 100_000
+DRIFT_WINDOW = 4
+DRIFT_REQUIRED_SAMPLES = 3
+LOGGER = logging.getLogger(__name__)
 TV_REASONS = {
     "app_changed": "The TV switched apps",
     "app_unverified": "The TV could not verify the active app or input",
@@ -209,7 +221,68 @@ class LivePath:
 
     @property
     def identity(self) -> tuple:
-        return id(self.source), self.generation, id(self.bridge), id(self.stream)
+        return (getattr(self.source, "stream_session_id", None),
+                id(self.source), self.generation, id(self.bridge), id(self.stream))
+
+
+@dataclass
+class DriftMonitor:
+    """Track a baseline and recent reliable estimates for a single playback session."""
+
+    output_name: str
+    identity: tuple
+    started_at: float = field(default_factory=monotonic)
+    recent: deque[int | None] = field(default_factory=lambda: deque(maxlen=DRIFT_WINDOW))
+    baseline_us: int | None = None
+    accepted: int = 0
+    rejected: int = 0
+    latest_us: int | None = None
+    latest_at: float | None = None
+    outcome: str | None = None
+
+    def observe(self, value: int | None, now: float) -> None:
+        self.recent.append(value)
+        if value is None:
+            self.rejected += 1
+            return
+        self.accepted += 1
+        self.latest_us, self.latest_at = value, now
+        if self.baseline_us is not None:
+            return
+        valid = [sample for sample in self.recent if sample is not None][-DRIFT_REQUIRED_SAMPLES:]
+        if len(valid) == DRIFT_REQUIRED_SAMPLES and max(valid) - min(valid) < DRIFT_THRESHOLD_US:
+            self.baseline_us = int(median(valid))
+            self.recent.clear()
+
+    def confirmed_shift_us(self) -> int | None:
+        if self.baseline_us is None:
+            return None
+        changes = [sample - self.baseline_us for sample in self.recent if sample is not None]
+        if not changes or abs(changes[-1]) < DRIFT_THRESHOLD_US:
+            return None
+        sign = 1 if changes[-1] > 0 else -1
+        matching = [change for change in changes if sign * change >= DRIFT_THRESHOLD_US]
+        return int(median(matching)) if len(matching) >= DRIFT_REQUIRED_SAMPLES else None
+
+    def label(self, now: float) -> str:
+        elapsed = min(DRIFT_DURATION_SECONDS, int(now - self.started_at))
+        status = self.outcome or f"Monitoring {ui_text(self.output_name)} · {elapsed}/{DRIFT_DURATION_SECONDS} s"
+        metrics = [f"Reliable estimates · {self.accepted} · Unmatched windows · {self.rejected}"]
+        if self.baseline_us is None:
+            metrics.append("Waiting for three consistent estimates to establish a baseline.")
+        else:
+            metrics.append(f"Session baseline · {self.baseline_us / 1000:.0f} ms")
+            if self.latest_us is not None and self.latest_at is not None:
+                age = now - self.latest_at
+                metrics.append(f"Last reliable estimate · {self.latest_us / 1000:.0f} ms · {int(age)} s ago")
+                shift = self.confirmed_shift_us()
+                if shift is not None:
+                    label = "Last confirmed shift" if self.outcome or age > DRIFT_INTERVAL_SECONDS * 2 else "Confirmed shift"
+                    metrics.append(f"{label} · {shift / 1000:+.0f} ms")
+                elif not self.outcome:
+                    metrics.append(f"Waiting for three readings that agree on a shift of at least "
+                                   f"{DRIFT_THRESHOLD_US / 1000:.0f} ms.")
+        return "**" + status + "**\n\n" + "\n".join(f"- {line}" for line in metrics)
 
 
 class NativeTimingProvider(PluginProvider):
@@ -224,6 +297,8 @@ class NativeTimingProvider(PluginProvider):
         self._tv_snapshot = None
         self._tv_lock = asyncio.Lock()
         self._tv_checked = False
+        self._drift_monitor: DriftMonitor | None = None
+        self._drift_task: asyncio.Task[None] | None = None
 
     async def get_audio_sources(self):
         """The timing panel does not own an audio source."""
@@ -344,6 +419,20 @@ class NativeTimingProvider(PluginProvider):
                     status += f"\n\n**Last estimate** · {delay_us / 1000:.0f} ms · {int(monotonic() - age_origin)} s ago"
         history = "\n".join(f"- {delay / 1000:.0f} ms" for identity, _, delay in reversed(self._readings)
                             if path is not None and identity == path.identity)
+        monitor = self._drift_monitor
+        show_monitor = monitor is not None and (path is None or monitor.identity == path.identity)
+        tracking = self._drift_task is not None
+        if show_monitor:
+            drift_status = monitor.label(monotonic())
+        elif tracking:
+            drift_status = "Playback changed. Monitoring will end on the next check."
+        else:
+            drift_status = "Start monitoring during playback to compare stream delay against a session baseline."
+        drift_actions = []
+        if tracking:
+            drift_actions = [(STOP_DRIFT, "Stop drift monitoring"), (REFRESH_DRIFT, "Refresh drift status")]
+        elif path is not None:
+            drift_actions = [(START_DRIFT, "Start drift monitoring")]
         return (
             ConfigEntry(key=NATIVE_TIMING_ONLY, type=ConfigEntryType.BOOLEAN,
                         label="Native Sendspin diagnostics only", default_value=True, hidden=True),
@@ -363,38 +452,101 @@ class NativeTimingProvider(PluginProvider):
                         action=REFRESH, action_label="Measure streaming delay"),
             *((ConfigEntry(key="native_timing_history", type=ConfigEntryType.LABEL,
                            label="**Recent estimates for this stream**\n\n" + history),) if history else ()),
+            ConfigEntry(key="native_drift_heading", type=ConfigEntryType.DIVIDER, label="Streaming drift"),
+            ConfigEntry(key="native_drift_status", type=ConfigEntryType.LABEL, label=drift_status),
+            *(ConfigEntry(key=key, type=ConfigEntryType.ACTION, label=title, action=key, action_label=title)
+              for key, title in drift_actions),
         )
 
     async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...]:
         if action == REFRESH_DIAGNOSTICS:
             await self._refresh_tv_diagnostics()
             return await self.get_config_entries()
+        if action == START_DRIFT:
+            path = await self._active_path()
+            if self._drift_task is None and path is not None:
+                monitor = self._drift_monitor = DriftMonitor(path.output_name, path.identity)
+                self._drift_task = asyncio.create_task(self._monitor_drift(path, monitor))
+            return await self.get_config_entries()
+        if action == STOP_DRIFT:
+            await self._stop_drift_monitor()
+            return await self.get_config_entries()
+        if action == REFRESH_DRIFT:
+            return await self.get_config_entries()
         if action != REFRESH:
             raise ActionUnavailable("Unknown Fire TV native timing action")
         if self._timing_lock.locked():
             return await self.get_config_entries()
-        async with self._timing_lock:
-            path = await self._active_path()
-            if path is not None:
-                if self._identity != path.identity:
-                    self._readings.clear()
-                    self._identity = path.identity
-                self._status = "Measuring the active stream."
-                try:
-                    # Snapshot an existing capture window, then wait for its scheduled copy.
-                    window = capture_window(path.bridge, path.stream.now_us())
-                    delay = await self._match(path, window) if window else None
-                except (AttributeError, TypeError, ValueError, OverflowError):
-                    delay = None
-                latest = await self._active_path()
-                if latest is not None and latest.identity == path.identity:
-                    if delay is None:
-                        self._status = "No reliable match. Try again during continuous, varied program audio."
-                    else:
-                        output = ui_text(path.output_name)
-                        self._status = f"Scheduled output · {output}"
-                        self._readings.append((path.identity, monotonic(), delay))
+        path = await self._active_path()
+        if path is not None and not self._timing_lock.locked():
+            await self._measure(path)
         return await self.get_config_entries()
+
+    async def _measure(self, path: LivePath) -> tuple[bool, int | None]:
+        """Measure one window and discard it if the active playback has changed."""
+        async with self._timing_lock:
+            current = await self._active_path()
+            if current is None or current.identity != path.identity:
+                return False, None
+            if self._identity != path.identity:
+                self._readings.clear()
+                self._identity = path.identity
+            self._status = "Measuring the active stream."
+            delay = None
+            try:
+                # Snapshot an existing capture window, then wait for its scheduled copy.
+                window = capture_window(path.bridge, path.stream.now_us())
+                if window is not None:
+                    delay = await self._match(path, window)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pass
+            except asyncio.CancelledError:
+                self._status = "Measurement stopped."
+                raise
+            latest = await self._active_path()
+            if latest is None or latest.identity != path.identity:
+                return False, None
+            if delay is None:
+                self._status = "No reliable match. Try again during continuous, varied program audio."
+            else:
+                self._status = f"Scheduled output · {ui_text(path.output_name)}"
+                self._readings.append((path.identity, monotonic(), delay))
+            return True, delay
+
+    async def _monitor_drift(self, path: LivePath, monitor: DriftMonitor) -> None:
+        try:
+            async with asyncio.timeout(DRIFT_DURATION_SECONDS):
+                while True:
+                    started = monotonic()
+                    same_stream, delay = await self._measure(path)
+                    if not same_stream:
+                        monitor.outcome = "Monitoring ended. The stream stopped or changed."
+                        return
+                    monitor.observe(delay, monotonic())
+                    await asyncio.sleep(max(0.0, started + DRIFT_INTERVAL_SECONDS - monotonic()))
+        except TimeoutError:
+            monitor.outcome = "Monitoring completed."
+        except asyncio.CancelledError:
+            monitor.outcome = "Monitoring stopped."
+            raise
+        except Exception as error:
+            monitor.outcome = "Monitoring ended because timing data became unavailable."
+            LOGGER.warning("Fire TV drift monitoring ended with %s", type(error).__name__)
+        finally:
+            self._drift_task = None
+
+    async def _stop_drift_monitor(self) -> None:
+        if (task := self._drift_task) is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            if self._drift_task is task:  # A task canceled before its first tick never enters finally.
+                self._drift_task = None
+                if self._drift_monitor is not None:
+                    self._drift_monitor.outcome = "Monitoring stopped."
+
+    async def unload(self, is_removed: bool = False) -> None:
+        await self._stop_drift_monitor()
 
     async def _match(self, path: LivePath, window: Window) -> int | None:
         # This range is deliberately bounded. Wait until plausible competing hits have
