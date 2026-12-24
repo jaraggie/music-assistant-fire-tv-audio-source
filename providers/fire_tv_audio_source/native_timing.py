@@ -15,6 +15,8 @@ from sys import byteorder
 from time import monotonic
 
 from music_assistant.models.plugin import PluginProvider
+from music_assistant.providers.sendspin.buffer_feedback import BufferFeedback
+from music_assistant.providers.sendspin.source_controls import AdjustableSourceBridge, SourceHandoff
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import ActionUnavailable
@@ -27,6 +29,8 @@ REFRESH_DIAGNOSTICS = "refresh_native_fire_tv_diagnostics"
 START_DRIFT = "start_fire_tv_drift_monitor"
 STOP_DRIFT = "stop_fire_tv_drift_monitor"
 REFRESH_DRIFT = "refresh_fire_tv_drift_monitor"
+HANDOFF_SOURCE_ID = "native_server_handoff_client_id"
+ENABLE_BUFFER_CORRECTION = "enable_native_buffer_correction"
 WINDOW_BINS = 36
 STEP_US = 5_000
 BIN_US = 2 * STEP_US
@@ -40,6 +44,7 @@ DRIFT_REQUIRED_SAMPLES = 3
 LOGGER = logging.getLogger(__name__)
 TV_REASONS = {
     "app_changed": "The TV switched apps",
+    "native_handoff_ready": "The new Fire TV app is eligible for capture",
     "app_unverified": "The TV could not verify the active app or input",
     "awaiting_confirmation": "Approve Start now on the TV. The share is still waiting.",
     "awaiting_sendspin_request": "Waiting for a Music Assistant share",
@@ -299,6 +304,76 @@ class NativeTimingProvider(PluginProvider):
         self._tv_checked = False
         self._drift_monitor: DriftMonitor | None = None
         self._drift_task: asyncio.Task[None] | None = None
+        self._unregister_handoff = None
+        self._feedback: BufferFeedback | None = None
+
+    async def loaded_in_mass(self) -> None:
+        """Register controls for one explicitly configured paired source."""
+        source_id = self.config.get_value(HANDOFF_SOURCE_ID)
+        sendspin = self.mass.get_provider("sendspin")
+        if not isinstance(source_id, str) or not source_id or sendspin is None:
+            return
+        self._unregister_handoff = sendspin.sources.register_source_handoff(
+            source_id, SourceHandoff(self._identify_capture, self._await_handoff)
+        )
+
+    async def _read_scope(self) -> dict:
+        hass = self.mass.get_provider("hass")
+        if hass is None:
+            return {}
+        try:
+            async with asyncio.timeout(2):
+                result = await hass.hass.send_command(
+                    "call_service", domain="fire_tv_snapshot", service="audio_pilot_sample_native",
+                    service_data={}, return_response=True,
+                )
+        except Exception:
+            return {}
+        snapshot = result.get("response", result)
+        age = snapshot.get("sample_age_seconds")
+        latest = snapshot.get("latest")
+        if snapshot.get("source_entity") != FAMILY or not isinstance(latest, dict):
+            return {}
+        if type(age) not in (int, float) or not 0 <= age < 3:
+            return {}
+        return latest
+
+    async def _identify_capture(self) -> str | None:
+        source_id = self.config.get_value(HANDOFF_SOURCE_ID)
+        provider = self.mass.get_provider("sendspin")
+        sources = await provider.sources.get_audio_sources() if provider else []
+        if not any(source.item_id == source_id and source.name == FAMILY_FEED_NAME for source in sources):
+            return None
+        deadline = monotonic() + 4
+        while monotonic() < deadline:
+            latest = await self._read_scope()
+            reference = latest.get("selection_ref")
+            if (
+                latest.get("state") == "verified_pcm"
+                and latest.get("recorder_active") is True
+                and latest.get("grant_active") is True
+                and isinstance(reference, str)
+                and re.fullmatch(r"[a-f0-9]{16}", reference)
+            ):
+                return reference
+            await asyncio.sleep(0.25)
+        return None
+
+    async def _await_handoff(self, reference: str) -> bool:
+        deadline = monotonic() + 4
+        while monotonic() < deadline:
+            latest = await self._read_scope()
+            if latest:
+                if latest.get("selection_ref") != reference or latest.get("grant_active") is not True:
+                    return False
+                if latest.get("recorder_active") is False:
+                    reason = latest.get("reason")
+                    if reason == "native_handoff_ready":
+                        return True
+                    if reason != "app_changed":
+                        return False
+            await asyncio.sleep(0.25)
+        return False
 
     async def get_audio_sources(self):
         """The timing panel does not own an audio source."""
@@ -436,6 +511,14 @@ class NativeTimingProvider(PluginProvider):
         return (
             ConfigEntry(key=NATIVE_TIMING_ONLY, type=ConfigEntryType.BOOLEAN,
                         label="Native Sendspin diagnostics only", default_value=True, hidden=True),
+            ConfigEntry(key=HANDOFF_SOURCE_ID, type=ConfigEntryType.STRING, required=False,
+                        label="Verified Fire TV Sendspin source ID",
+                        description="Opt this paired Fire TV into app handoff after provider reload."),
+            ConfigEntry(key=ENABLE_BUFFER_CORRECTION, type=ConfigEntryType.BOOLEAN,
+                        label="Automatic buffer correction", default_value=False,
+                        description="Allow measured corrections during a manually started drift check."),
+            *((ConfigEntry(key="native_buffer_correction_state", type=ConfigEntryType.LABEL,
+                           label=self._feedback.reason),) if self._feedback else ()),
             ConfigEntry(key="native_feed_heading", type=ConfigEntryType.DIVIDER,
                         label="Family Room TV feed diagnostics"),
             ConfigEntry(key="native_feed_status", type=ConfigEntryType.LABEL,
@@ -514,6 +597,12 @@ class NativeTimingProvider(PluginProvider):
             return True, delay
 
     async def _monitor_drift(self, path: LivePath, monitor: DriftMonitor) -> None:
+        feedback = (
+            BufferFeedback(path) if self.config.get_value(ENABLE_BUFFER_CORRECTION) is True
+            and self.config.get_value(HANDOFF_SOURCE_ID) == path.source.client_id
+            and isinstance(path.bridge, AdjustableSourceBridge) else None
+        )
+        self._feedback = feedback
         try:
             async with asyncio.timeout(DRIFT_DURATION_SECONDS):
                 while True:
@@ -523,6 +612,8 @@ class NativeTimingProvider(PluginProvider):
                         monitor.outcome = "Monitoring ended. The stream stopped or changed."
                         return
                     monitor.observe(delay, monotonic())
+                    if feedback is not None:
+                        feedback.observe(delay, monitor.baseline_us, monitor.confirmed_shift_us())
                     await asyncio.sleep(max(0.0, started + DRIFT_INTERVAL_SECONDS - monotonic()))
         except TimeoutError:
             monitor.outcome = "Monitoring completed."
@@ -533,6 +624,10 @@ class NativeTimingProvider(PluginProvider):
             monitor.outcome = "Monitoring ended because timing data became unavailable."
             LOGGER.warning("Fire TV drift monitoring ended with %s", type(error).__name__)
         finally:
+            if feedback is not None:
+                if path.source.generation == path.generation and path.source.bridge is feedback.bridge:
+                    feedback.bridge.restore_target()
+                self._feedback = None
             self._drift_task = None
 
     async def _stop_drift_monitor(self) -> None:
@@ -547,6 +642,9 @@ class NativeTimingProvider(PluginProvider):
 
     async def unload(self, is_removed: bool = False) -> None:
         await self._stop_drift_monitor()
+        if self._unregister_handoff is not None:
+            self._unregister_handoff()
+            self._unregister_handoff = None
 
     async def _match(self, path: LivePath, window: Window) -> int | None:
         # This range is deliberately bounded. Wait until plausible competing hits have
