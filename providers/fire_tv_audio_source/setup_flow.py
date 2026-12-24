@@ -25,7 +25,7 @@ async def run_setup(session: SetupSession) -> None:
     choices = await connected_source_options(session.mass, session.context.values.get("family_room_pilot") is True)
     selected = session.context.values.get(CONNECTED_SOURCES)
     name_template = session.context.values.get(ADVERTISED_DEVICE_NAME)
-    timing_only = session.context.values.get(NATIVE_TIMING_ONLY) is True
+    timing_only = session.context.values.get(NATIVE_TIMING_ONLY) is not False
     errors = None
     while True:
         picker = connected_sources_entry(choices, selected)

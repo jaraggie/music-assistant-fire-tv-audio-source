@@ -131,7 +131,9 @@ async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> ProviderInstanceType:
     """Initialize the provider."""
-    if config.get_value(NATIVE_TIMING_ONLY) is True:
+    # A disabled MA provider cannot save its reconfigure flow before first load.
+    # The native release therefore starts safely in diagnostics mode when the option is absent.
+    if config.get_value(NATIVE_TIMING_ONLY) is not False:
         from .native_timing import NativeTimingProvider
 
         return NativeTimingProvider(mass, manifest, config, set())
