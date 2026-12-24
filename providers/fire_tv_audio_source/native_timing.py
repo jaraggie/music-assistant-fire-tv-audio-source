@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from array import array
 from collections import deque
 from dataclasses import dataclass
@@ -15,14 +16,64 @@ from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import ActionUnavailable
 
-from . import NATIVE_TIMING_ONLY
+from . import FAMILY, NATIVE_TIMING_ONLY
 
 FAMILY_FEED_NAME = "Family Room TV | FireTV Feed"
 REFRESH = "sample_native_fire_tv_timing"
+REFRESH_DIAGNOSTICS = "refresh_native_fire_tv_diagnostics"
 WINDOW_BINS = 36
 STEP_US = 5_000
 BIN_US = 2 * STEP_US
 MAX_DELAY_US = 3_000_000
+TV_STATUS_MAX_AGE = 15
+TV_REASONS = {
+    "app_changed": "The TV switched apps",
+    "app_unverified": "The TV could not verify the active app or input",
+    "awaiting_confirmation": "Approve Start now on the TV. The share is still waiting.",
+    "awaiting_sendspin_request": "Waiting for a Music Assistant share",
+    "confirmation_canceled": "The TV capture confirmation was canceled",
+    "confirmation_denied": "The TV capture confirmation was declined",
+    "confirmation_expired": "The TV capture confirmation ran out of time",
+    "fresh_scoped_audio": "Verified audio from the active app",
+    "new_verified_power_session_required": "Capture needs a new TV power-on session",
+    "no_recent_verified_audio": "The recorder has not verified recent audio",
+    "record_audio_permission_denied": "Fire OS denied microphone permission",
+    "sendspin_request_ended": "Music Assistant ended the share",
+}
+
+
+def ui_text(value: str) -> str:
+    """Escape player names and other plain text inside diagnostic Markdown."""
+    return re.sub(r"([&<>!\\`*_\[\]{}()#+\-|])", r"\\\1", " ".join(value.split()))
+
+
+def tv_status_lines(snapshot: dict) -> list[str]:
+    """Format allowlisted native TV measurements without retaining the raw response."""
+    latest = snapshot.get("latest")
+    if snapshot.get("source_entity") != FAMILY or not isinstance(latest, dict):
+        return []
+    lines = []
+    if type(latest.get("grant_active")) is bool:
+        grant = "Active" if latest["grant_active"] else "Inactive"
+        lines.append(f"Android capture approval · {grant}")
+    if type(latest.get("recorder_active")) is bool:
+        recorder = "Active" if latest["recorder_active"] else "Off"
+        lines.append(f"TV recorder · {recorder}")
+    reason = latest.get("reason") or latest.get("state")
+    if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,80}", reason):
+        lines.append(f"Capture status · {TV_REASONS.get(reason, reason.replace('_', ' ').capitalize())}")
+    for key, label, unit in (
+        ("sendspin_recorder_bound_ms", "Recorder opened", " ms"),
+        ("sendspin_first_verified_window_ms", "First verified TV audio", " ms"),
+        ("sendspin_first_pcm_queued_ms", "First PCM queued for Sendspin", " ms"),
+        ("sendspin_frames", "TV frames queued", ""),
+        ("sendspin_timestamp_drops", "TV timestamp drops", ""),
+        ("dropped_network_chunks", "TV network chunks dropped", ""),
+    ):
+        value = latest.get(key)
+        if type(value) is int and value >= 0:
+            lines.append(f"{label} · {value:,}{unit}")
+    return lines
 
 
 def energy_steps(pcm: bytes, fmt, *, floating: bool = False) -> tuple[float, ...]:
@@ -170,43 +221,119 @@ class NativeTimingProvider(PluginProvider):
         self._readings = deque(maxlen=8)
         self._status = None
         self._identity = None
+        self._tv_snapshot = None
+        self._tv_lock = asyncio.Lock()
+        self._tv_checked = False
 
     async def get_audio_sources(self):
         """The timing panel does not own an audio source."""
         return []
 
-    async def _active_path(self) -> LivePath | None:
+    async def _inspect_feed(self) -> tuple[LivePath | None, list[str]]:
+        """Read the current Sendspin request and the latest scheduled output."""
         provider = self.mass.get_provider("sendspin")
         if provider is None:
-            return None
+            return None, ["Sendspin · Unavailable in Music Assistant"]
         try:
             sources = provider.sources
             matches = [source for source in await sources.get_audio_sources()
                        if source.name == FAMILY_FEED_NAME]
             if len(matches) != 1:
-                return None
+                return None, ["Family Room feed · Unavailable. Check the TV’s Sendspin connection."]
             source = sources._get_session(matches[0].item_id)
-            if source is None or source.bridge is None:
-                return None
+            if source is None:
+                return None, ["Request · Idle. No share is running."]
+            lines = ["Request · Music Assistant has requested the feed"]
+            age = monotonic() - getattr(source, "last_pcm_monotonic", float("-inf"))
+            bridge = source.bridge
+            if bridge is None or (hasattr(source, "pcm_received") and not source.pcm_received.is_set()):
+                elapsed = f" ({age:.1f} s since last source activity)" if isfinite(age) and age >= 0 else ""
+                lines.append(f"Digital audio · Waiting for the first TV frames{elapsed}. Keep this request open.")
+                return None, lines
+            if age > 2 and isfinite(age):
+                lines.append(f"Digital audio · Interrupted. Last TV frames received {age:.1f} s ago.")
+                return None, lines
+            lines.append("Digital audio · Music Assistant is receiving TV frames")
+            if type(buffer_us := getattr(bridge, "occupancy_us", None)) is int:
+                lines.append(f"Music Assistant input buffer · {buffer_us / 1000:.0f} ms")
+            if type(underruns := getattr(bridge, "_window_underruns", None)) is int:
+                lines.append(f"Input underruns in the current buffer window · {underruns}")
             output = self.mass.players.get_protocol(source.player_id)
+            if output is None or not output.available:
+                lines.append("Output · Unavailable")
+                return None, lines
+            lines.append(f"Output · {ui_text(output.name)}")
             playback = output.playback_session
             stream = playback._push_stream
             details = playback._item_streamdetails
             clients = tuple(output.api.group.clients)
-            if (not output.available or stream is None or stream.is_stopped or not stream.is_live
+            if (stream is None or stream.is_stopped or not stream.is_live
                     or details is None or details.item_id != source.client_id
-                    or details.provider != provider.instance_id
-                    or len(clients) != 1 or clients[0].client_id != output.protocol_id
-                    or playback._announcement is not None):
-                return None
-            return LivePath(source, source.generation, source.bridge, playback, stream, output.name)
+                    or details.provider != provider.instance_id):
+                lines.append("Playback · Waiting for the Sendspin output schedule")
+                return None, lines
+            if getattr(playback, "_history", ()):
+                lines.append("Playback · Music Assistant has scheduled TV audio")
+            else:
+                lines.append("Playback · Output stream open. Waiting for scheduled audio.")
+            if len(clients) != 1 or clients[0].client_id != output.protocol_id:
+                lines.append("Delay measurement · Select a single Sendspin output")
+                return None, lines
+            if playback._announcement is not None:
+                lines.append("Delay measurement · Wait for the announcement to finish")
+                return None, lines
+            return LivePath(source, source.generation, bridge, playback, stream, output.name), lines
         except (AttributeError, TypeError, IndexError):
             # These read-only internals are version-dependent. Unsupported server builds
             # should leave timing unavailable and continue regular Sendspin playback.
-            return None
+            return None, ["Sendspin diagnostics · Unavailable on this server"]
+
+    async def _active_path(self) -> LivePath | None:
+        path, _ = await self._inspect_feed()
+        return path
+
+    async def _refresh_tv_diagnostics(self) -> None:
+        if self._tv_lock.locked():
+            return
+        async with self._tv_lock:
+            self._tv_snapshot = None
+            self._tv_checked = True
+            hass = self.mass.get_provider("hass")
+            if hass is None:
+                return
+            try:
+                async with asyncio.timeout(5):
+                    result = await hass.hass.send_command(
+                        "call_service", domain="fire_tv_snapshot", service="audio_pilot_sample_native",
+                        service_data={}, return_response=True,
+                    )
+                snapshot = result.get("response", result)
+                lines = tv_status_lines(snapshot)
+            except Exception:
+                # A missing service, denied read or unavailable TV leaves the MA stages usable.
+                return
+            if lines:
+                age = snapshot.get("sample_age_seconds")
+                if not (type(age) in (int, float) and 0 <= age < TV_STATUS_MAX_AGE):
+                    return
+                self._tv_snapshot = monotonic() - age, lines
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        path = await self._active_path()
+        path, diagnostics = await self._inspect_feed()
+        if self._tv_snapshot is not None:
+            sampled_at, tv_lines = self._tv_snapshot
+            age = monotonic() - sampled_at
+            if age < TV_STATUS_MAX_AGE:
+                diagnostics.extend([f"TV status sampled {int(age)} s ago", *tv_lines])
+            else:
+                diagnostics.append("TV status · Sample expired. Select Refresh diagnostics.")
+        elif self._tv_lock.locked():
+            diagnostics.append("TV status · Reading Fire OS capture status")
+        elif self._tv_checked:
+            diagnostics.append("TV status · Home Assistant could not read the TV. "
+                               "Music Assistant status is shown above.")
+        else:
+            diagnostics.append("TV status · Refresh diagnostics to check Fire OS capture status.")
         status = "Play **Family Room TV | FireTV Feed** on a single Sendspin output to measure timing."
         if path is not None:
             status = "Select **Measure streaming delay** while the program is playing."
@@ -220,6 +347,12 @@ class NativeTimingProvider(PluginProvider):
         return (
             ConfigEntry(key=NATIVE_TIMING_ONLY, type=ConfigEntryType.BOOLEAN,
                         label="Native Sendspin diagnostics only", default_value=True, hidden=True),
+            ConfigEntry(key="native_feed_heading", type=ConfigEntryType.DIVIDER,
+                        label="Family Room TV feed diagnostics"),
+            ConfigEntry(key="native_feed_status", type=ConfigEntryType.LABEL,
+                        label="\n".join(f"- {line}" for line in diagnostics)),
+            ConfigEntry(key=REFRESH_DIAGNOSTICS, type=ConfigEntryType.ACTION,
+                        label="Refresh diagnostics", action=REFRESH_DIAGNOSTICS, action_label="Refresh diagnostics"),
             ConfigEntry(key="native_timing_heading", type=ConfigEntryType.DIVIDER,
                         label="Family Room TV streaming delay"),
             ConfigEntry(key="native_timing_status", type=ConfigEntryType.LABEL, label=status + (
@@ -233,6 +366,9 @@ class NativeTimingProvider(PluginProvider):
         )
 
     async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...]:
+        if action == REFRESH_DIAGNOSTICS:
+            await self._refresh_tv_diagnostics()
+            return await self.get_config_entries()
         if action != REFRESH:
             raise ActionUnavailable("Unknown Fire TV native timing action")
         if self._timing_lock.locked():
@@ -255,7 +391,7 @@ class NativeTimingProvider(PluginProvider):
                     if delay is None:
                         self._status = "No reliable match. Try again during continuous, varied program audio."
                     else:
-                        output = path.output_name.replace("\n", " ")
+                        output = ui_text(path.output_name)
                         self._status = f"Scheduled output · {output}"
                         self._readings.append((path.identity, monotonic(), delay))
         return await self.get_config_entries()
