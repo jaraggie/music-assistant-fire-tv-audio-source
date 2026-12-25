@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 import re
 from contextlib import suppress
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ CORRECTION = "validation_check_correction"
 APPS = {"youtube": "com.amazon.firetv.youtube", "youtube_tv": "com.amazon.firetv.youtube.tv"}
 MAX_RUN_SECONDS = 255
 ROOMS = {"media_player.kitchen_tv_session", "media_player.game_room_cube_session"}
+IDLE_PACKAGE = "com.amazon.tv.launcher"
 
 
 class Blocked(Exception):
@@ -42,6 +44,27 @@ class Receiver:
     protocol: str
     entity: str
     route: int
+
+
+def source_context_safe(foreground: str | None, playing: bool | None,
+                        *, owned_package: str | None = None) -> bool:
+    """Allow only an idle launcher or the test app already opened by this run."""
+    if type(playing) is not bool:
+        return False
+    if owned_package is not None:
+        return foreground == owned_package
+    return foreground == IDLE_PACKAGE and playing is False
+
+
+def correlation_metadata(tv_session: tuple[int, int], selection_id: str | None,
+                         outputs: list[str]) -> dict[str, Any]:
+    """Return stable report references without exporting opaque session identifiers."""
+    boot_count, consent_started_ms = tv_session
+    tv_ref = sha256(f"{boot_count}:{consent_started_ms}".encode()).hexdigest()[:16]
+    selection_ref = (sha256(selection_id.encode()).hexdigest()[:16]
+                     if isinstance(selection_id, str) and selection_id else None)
+    return {"tv_session_ref": tv_ref, "source_selection_ref": selection_ref,
+            "outputs": list(outputs)}
 
 
 class ValidationRun:
@@ -189,6 +212,8 @@ class ValidationRun:
         self.feed = entries[0]
         self.result['server_version'] = self.mass.version
         self.result['provider_revision'] = 'unattended-validator-v1'
+        self.output_ids = [receiver.protocol for receiver in self.receivers]
+        self.result['outputs'] = self.output_ids
 
     async def _device(self, target: str, operation: str, **data: str) -> dict:
         hass = self.mass.get_provider('hass')
@@ -213,6 +238,12 @@ class ValidationRun:
         self.grant = (tv.get('boot_count'), tv.get('consent_session_started_ms'))
         if any(value is None for value in self.grant):
             raise Blocked('TV session identity is unavailable')
+        context = await self._device(FAMILY, 'readiness')
+        if not source_context_safe(context.get('foreground'), context.get('playing')):
+            raise Blocked('The source TV is busy or not at its idle launcher; leave its current session alone')
+        self.media_owned = False
+        self.media_app = None
+        self.result.update(correlation_metadata(self.grant, None, self.output_ids))
         self._stage('ARC route and idle outputs')
         self.arc = await self._device(FAMILY, 'arc')
         if self.arc.get('route') != 'arc' or self.arc.get('muted') is not False:
@@ -268,8 +299,14 @@ class ValidationRun:
         if not self._owned():
             if self.sources._get_session(self.feed.item_id) is not None or not await self._capture_idle():
                 raise Blocked('Family Room is already in use or its capture state is unknown')
+        context = await self._device(FAMILY, 'readiness')
+        if not source_context_safe(context.get('foreground'), context.get('playing'),
+                                   owned_package=self.media_app if self.media_owned else None):
+            raise Blocked('The source TV session changed; leaving it untouched')
         if (await self._device(FAMILY, 'open', app=app, media=self.programs[app])).get('accepted') is not True:
             raise Blocked('The TV app could not open the configured test program')
+        self.media_owned = True
+        self.media_app = APPS[app]
         await self._wait(lambda: self._foreground(app), 12, 'Expected TV app did not come to the foreground')
         self._stage('wait for local TV playback')
         await self._wait(lambda: self._local_playing(app), 12, 'The TV did not report an active local media session')
@@ -294,6 +331,9 @@ class ValidationRun:
                     self.owner_id = possible.playback_session_id
         if self.owner is None:
             raise Blocked('Music Assistant did not establish the requested source selection')
+        self.result['source_selection_ref'] = correlation_metadata(
+            self.grant, self.owner_id, self.output_ids
+        )['source_selection_ref']
 
     def _owned(self) -> bool:
         return (self.owner is not None and self.owner.playback_session_id == self.owner_id
@@ -335,8 +375,12 @@ class ValidationRun:
         return (await self.provider._read_scope()).get('recorder_active') is False
 
     async def _playback_paused(self) -> bool:
-        tv = await self.provider._read_scope()
-        return tv.get('recorder_active') is False or tv.get('reason') == 'no_recent_verified_audio'
+        if self.media_app is None:
+            return False
+        playback = await self._device(FAMILY, 'playback', app=('youtube_tv'
+                                                               if self.media_app == APPS['youtube_tv']
+                                                               else 'youtube'))
+        return playback.get('active') is True and playback.get('playing') is False
 
     async def _handoff(self) -> None:
         await self._open('youtube')
@@ -429,6 +473,9 @@ class ValidationRun:
         self.case.update(capture_generation=generation, scheduled_delay_ms=round(estimated / 1000),
                          verified_receivers=len(verified),
                          renderer_delay_ms=[round(delay / 1000) for _, delay in verified.values()],
+                         tv_session_ref=self.result.get('tv_session_ref'),
+                         source_selection_ref=self.result.get('source_selection_ref'),
+                         outputs=self.output_ids,
                          arc=self.arc, local_playback='playing',
                          source_dropped_chunks=now_tv.get('dropped_network_chunks'),
                          sendspin_underruns=getattr(path.bridge, 'underruns', None),

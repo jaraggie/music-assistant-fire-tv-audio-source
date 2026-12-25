@@ -230,8 +230,8 @@ class FireTvAudioSourceProvider(PluginProvider):
         state = await self._source_state(source)
         sharing = (state.get("attributes") or {}).get("audio_sharing") or {}
         configured_path = sharing.get("stream_path")
-        path = configured_path if isinstance(configured_path, str) else stream_path(source)
-        if not re.fullmatch(r"/fire-tv/[a-z0-9_]+\.mp3\Z", path):
+        path = stream_path(source)
+        if configured_path is not None and configured_path != path:
             raise ProviderUnavailableError("Fire TV audio reader path is unavailable")
         return StreamDetails(
             provider=self.instance_id,

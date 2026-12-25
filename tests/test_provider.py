@@ -12,7 +12,8 @@ def install_stubs():
         name: types.ModuleType(name)
         for name in (
             "music_assistant", "music_assistant.models", "music_assistant.models.plugin",
-            "music_assistant_models", "music_assistant_models.enums", "music_assistant_models.errors",
+            "music_assistant_models", "music_assistant_models.config_entries",
+            "music_assistant_models.enums", "music_assistant_models.errors",
             "music_assistant_models.media_items", "music_assistant_models.media_items.audio_format",
             "music_assistant_models.streamdetails",
         )
@@ -30,7 +31,27 @@ def install_stubs():
     class StreamType:
         HTTP = "http"
 
+    class PlaybackState:
+        IDLE = "idle"
+
+    class ConfigEntryType:
+        BOOLEAN = "boolean"
+        LABEL = "label"
+        STRING = "string"
+
+    class ConfigEntry:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class ConfigValueOption:
+        def __init__(self, value, **kwargs):
+            self.value = value
+            self.__dict__.update(kwargs)
+
     class MusicError(Exception):
+        pass
+
+    class ActionUnavailable(MusicError):
         pass
 
     class PluginProvider:
@@ -41,6 +62,9 @@ def install_stubs():
             self.supported_features = features
             self.instance_id = "fire_tv_audio_source"
             self.domain = "fire_tv_audio_source"
+
+        def get_config_value(self, key):
+            return None
 
     @dataclass(frozen=True)
     class ProviderMapping:
@@ -66,12 +90,18 @@ def install_stubs():
             self.__dict__.update(kwargs)
 
     modules["music_assistant.models.plugin"].PluginProvider = PluginProvider
+    modules["music_assistant_models"].__path__ = []
+    modules["music_assistant_models.config_entries"].ConfigEntry = ConfigEntry
+    modules["music_assistant_models.config_entries"].ConfigValueOption = ConfigValueOption
+    modules["music_assistant_models.enums"].ConfigEntryType = ConfigEntryType
     modules["music_assistant_models.enums"].ProviderFeature = ProviderFeature
     modules["music_assistant_models.enums"].MediaType = MediaType
     modules["music_assistant_models.enums"].ContentType = ContentType
     modules["music_assistant_models.enums"].StreamType = StreamType
+    modules["music_assistant_models.enums"].PlaybackState = PlaybackState
     modules["music_assistant_models.errors"].MediaNotFoundError = MusicError
     modules["music_assistant_models.errors"].ProviderUnavailableError = MusicError
+    modules["music_assistant_models.errors"].ActionUnavailable = ActionUnavailable
     modules["music_assistant_models.media_items"].AudioSource = AudioSource
     modules["music_assistant_models.media_items"].ProviderMapping = ProviderMapping
     modules["music_assistant_models.media_items.audio_format"].AudioFormat = AudioFormat
@@ -83,7 +113,9 @@ def install_stubs():
 
 install_stubs()
 module_path = Path(__file__).parents[1] / "providers/fire_tv_audio_source/__init__.py"
-spec = importlib.util.spec_from_file_location("fire_tv_audio_source", module_path)
+spec = importlib.util.spec_from_file_location(
+    "fire_tv_audio_source", module_path, submodule_search_locations=[str(module_path.parent)]
+)
 provider_module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = provider_module
 spec.loader.exec_module(provider_module)
@@ -188,6 +220,15 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(details.path, "http://127.0.0.1:8099/fire-tv/family_room_tv_session.mp3")
         self.assertEqual(self.client.calls, [])
+
+    async def test_source_rejects_another_sources_reader_path(self):
+        self.states[0]["attributes"]["audio_sharing"]["stream_path"] = (
+            "/fire-tv/movie_room_tv_session.mp3"
+        )
+        with self.assertRaises(provider_module.ProviderUnavailableError):
+            await self.provider.get_stream_details(
+                "fire_tv:media_player.family_room_tv_session", provider_module.MediaType.AUDIO_SOURCE
+            )
 
     async def test_unknown_session_state_with_audio_sharing_remains_available(self):
         self.states[0]["state"] = "unknown"
