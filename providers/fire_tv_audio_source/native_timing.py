@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from array import array
@@ -15,14 +16,17 @@ from sys import byteorder
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sendspin.buffer_feedback import BufferFeedback
 from music_assistant.providers.sendspin.source_controls import AdjustableSourceBridge, SourceHandoff
+from music_assistant_models.auth import UserRole
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
-from music_assistant_models.errors import ActionUnavailable
+from music_assistant_models.errors import ActionUnavailable, InsufficientPermissions
 
 from . import FAMILY, NATIVE_TIMING_ONLY
+from . import validation
 
 if TYPE_CHECKING:
     from music_assistant.providers.sendspin.player import SendspinPlayer
@@ -311,6 +315,7 @@ class NativeTimingProvider(PluginProvider):
         self._drift_task: asyncio.Task[None] | None = None
         self._unregister_handoff = None
         self._feedback: BufferFeedback | None = None
+        self._validation = validation.ValidationRun(self)
 
     async def loaded_in_mass(self) -> None:
         """Register controls for one explicitly configured paired source."""
@@ -343,8 +348,8 @@ class NativeTimingProvider(PluginProvider):
             return {}
         return latest
 
-    async def _identify_capture(self) -> str | None:
-        source_id = self.config.get_value(HANDOFF_SOURCE_ID)
+    async def _identify_capture(self, source_id: str | None = None) -> str | None:
+        source_id = source_id or self.config.get_value(HANDOFF_SOURCE_ID)
         provider = self.mass.get_provider("sendspin")
         sources = await provider.sources.get_audio_sources() if provider else []
         if not any(source.item_id == source_id and source.name == FAMILY_FEED_NAME for source in sources):
@@ -384,7 +389,7 @@ class NativeTimingProvider(PluginProvider):
         """The timing panel does not own an audio source."""
         return []
 
-    async def _inspect_feed(self) -> tuple[LivePath | None, list[str]]:
+    async def _inspect_feed(self, *, allow_group: bool = False) -> tuple[LivePath | None, list[str]]:
         """Read the current Sendspin request and the latest scheduled output."""
         provider = self.mass.get_provider("sendspin")
         if provider is None:
@@ -431,7 +436,7 @@ class NativeTimingProvider(PluginProvider):
                 lines.append("Playback · Music Assistant has scheduled TV audio")
             else:
                 lines.append("Playback · Output stream open. Waiting for scheduled audio.")
-            if len(clients) != 1 or clients[0].client_id != output.protocol_id:
+            if not allow_group and (len(clients) != 1 or clients[0].client_id != output.protocol_id):
                 lines.append("Delay measurement · Select a single Sendspin output")
                 return None, lines
             if playback._announcement is not None:
@@ -553,9 +558,46 @@ class NativeTimingProvider(PluginProvider):
             ConfigEntry(key="native_drift_status", type=ConfigEntryType.LABEL, label=drift_status),
             *(ConfigEntry(key=key, type=ConfigEntryType.ACTION, label=title, action=key, action_label=title)
               for key, title in drift_actions),
+            ConfigEntry(key="validation_heading", type=ConfigEntryType.DIVIDER, label="LAN validation"),
+            ConfigEntry(key=validation.PLAYER, type=ConfigEntryType.STRING, required=False,
+                        label="Authorized test player or group"),
+            ConfigEntry(key=validation.RECEIVERS, type=ConfigEntryType.STRING, required=False,
+                        multi_value=True, label="Receiver evidence mappings",
+                        description="One protocol ID|TV entity|Android route entry per test output."),
+            ConfigEntry(key=validation.YOUTUBE, type=ConfigEntryType.STRING, required=False,
+                        label="Approved YouTube test watch link"),
+            ConfigEntry(key=validation.LIVE, type=ConfigEntryType.STRING, required=False,
+                        label="Approved YouTube TV test watch link"),
+            ConfigEntry(key=validation.CORRECTION, type=ConfigEntryType.BOOLEAN, default_value=False,
+                        label="Include the live buffer correction trial"),
+            ConfigEntry(key="validation_status", type=ConfigEntryType.LABEL,
+                        label=self._validation.summary()),
+            *(ConfigEntry(key=key, type=ConfigEntryType.ACTION, label=title, action=key, action_label=title)
+              for key, title in ((validation.START, "Run LAN validation"),
+                                 (validation.CANCEL, "Cancel LAN validation"),
+                                 ("refresh_fire_tv_validation", "Refresh validation status"))),
         )
 
     async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...]:
+        if action in (validation.START, validation.CANCEL, validation.REPORT, "refresh_fire_tv_validation"):
+            user = get_current_user()
+            if user is not None and user.role != UserRole.ADMIN:
+                raise InsufficientPermissions("Only a Music Assistant administrator may run LAN validation")
+        if action == validation.START:
+            if self._drift_task is not None:
+                raise ActionUnavailable("Stop the current drift check before starting LAN validation")
+            self._validation.start()
+            return await self.get_config_entries()
+        if action == validation.CANCEL:
+            await self._validation.cancel()
+            return await self.get_config_entries()
+        if action == "refresh_fire_tv_validation":
+            return await self.get_config_entries()
+        if action == validation.REPORT:
+            return (ConfigEntry(key=validation.REPORT, type=ConfigEntryType.LABEL,
+                                label=json.dumps(self._validation.result)),)
+        if action in (START_DRIFT, STOP_DRIFT) and self._validation.task and not self._validation.task.done():
+            raise ActionUnavailable("LAN validation owns its drift check while it is running")
         if action == REFRESH_DIAGNOSTICS:
             await self._refresh_tv_diagnostics()
             return await self.get_config_entries()
@@ -663,18 +705,19 @@ class NativeTimingProvider(PluginProvider):
                     self._drift_monitor.outcome = "Monitoring stopped."
 
     async def unload(self, is_removed: bool = False) -> None:
+        await self._validation.cancel()
         await self._stop_drift_monitor()
         if self._unregister_handoff is not None:
             self._unregister_handoff()
             self._unregister_handoff = None
 
-    async def _match(self, path: LivePath, window: Window) -> int | None:
+    async def _match(self, path: LivePath, window: Window, *, allow_group: bool = False) -> int | None:
         # This range is deliberately bounded. Wait until plausible competing hits have
         # been committed before accepting a peak, with no extra stream or reader.
         deadline = window.start_us + MAX_DELAY_US + WINDOW_BINS * BIN_US
         samples: dict[int, Window] = {}
         for _ in range(12):
-            latest = await self._active_path()
+            latest, _ = await self._inspect_feed(allow_group=True) if allow_group else (await self._active_path(), [])
             if latest is None or latest.identity != path.identity:
                 return None
             history = path.playback._history
