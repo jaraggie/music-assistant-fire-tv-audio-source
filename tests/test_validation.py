@@ -11,6 +11,22 @@ validation = importlib.import_module("fire_tv_audio_source.validation")
 
 
 class ValidationSafetyTests(unittest.IsolatedAsyncioTestCase):
+    def test_lan_validation_entries_form_an_advanced_section(self):
+        entries = validation.config_entries("No validation run has been started.")
+        self.assertTrue(entries)
+        self.assertEqual(entries[0].type, "divider")
+        self.assertEqual(entries[0].label, "Advanced · LAN validation")
+        self.assertTrue(all(entry.advanced is True for entry in entries))
+        self.assertEqual(
+            {entry.key for entry in entries},
+            {
+                validation.PLAYER, validation.RECEIVERS, validation.YOUTUBE,
+                validation.LIVE, validation.CORRECTION, "validation_status",
+                validation.START, validation.CANCEL, "refresh_fire_tv_validation",
+                "validation_heading",
+            },
+        )
+
     def test_source_context_allows_only_idle_launcher_or_owned_test_app(self):
         self.assertTrue(validation.source_context_safe("com.amazon.tv.launcher", False))
         self.assertFalse(validation.source_context_safe("com.amazon.tv.launcher", True))

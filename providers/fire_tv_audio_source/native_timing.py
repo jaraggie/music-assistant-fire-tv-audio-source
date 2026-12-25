@@ -558,24 +558,7 @@ class NativeTimingProvider(PluginProvider):
             ConfigEntry(key="native_drift_status", type=ConfigEntryType.LABEL, label=drift_status),
             *(ConfigEntry(key=key, type=ConfigEntryType.ACTION, label=title, action=key, action_label=title)
               for key, title in drift_actions),
-            ConfigEntry(key="validation_heading", type=ConfigEntryType.DIVIDER, label="LAN validation"),
-            ConfigEntry(key=validation.PLAYER, type=ConfigEntryType.STRING, required=False,
-                        label="Authorized test player or group"),
-            ConfigEntry(key=validation.RECEIVERS, type=ConfigEntryType.STRING, required=False,
-                        multi_value=True, label="Receiver evidence mappings",
-                        description="One protocol ID|TV entity|Android route entry per test output."),
-            ConfigEntry(key=validation.YOUTUBE, type=ConfigEntryType.STRING, required=False,
-                        label="Approved YouTube test watch link"),
-            ConfigEntry(key=validation.LIVE, type=ConfigEntryType.STRING, required=False,
-                        label="Approved YouTube TV test watch link"),
-            ConfigEntry(key=validation.CORRECTION, type=ConfigEntryType.BOOLEAN, default_value=False,
-                        label="Include the live buffer correction trial"),
-            ConfigEntry(key="validation_status", type=ConfigEntryType.LABEL,
-                        label=self._validation.summary()),
-            *(ConfigEntry(key=key, type=ConfigEntryType.ACTION, label=title, action=key, action_label=title)
-              for key, title in ((validation.START, "Run LAN validation"),
-                                 (validation.CANCEL, "Cancel LAN validation"),
-                                 ("refresh_fire_tv_validation", "Refresh validation status"))),
+            *validation.config_entries(self._validation.summary()),
         )
 
     async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...]:

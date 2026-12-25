@@ -35,7 +35,9 @@ def install_stubs():
         IDLE = "idle"
 
     class ConfigEntryType:
+        ACTION = "action"
         BOOLEAN = "boolean"
+        DIVIDER = "divider"
         LABEL = "label"
         STRING = "string"
 

@@ -11,7 +11,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import ConfigEntryType, PlaybackState
 from music_assistant_models.errors import ActionUnavailable
 
 from . import FAMILY
@@ -65,6 +66,36 @@ def correlation_metadata(tv_session: tuple[int, int], selection_id: str | None,
                      if isinstance(selection_id, str) and selection_id else None)
     return {"tv_session_ref": tv_ref, "source_selection_ref": selection_ref,
             "outputs": list(outputs)}
+
+
+def config_entries(status: str) -> tuple[ConfigEntry, ...]:
+    """Group LAN validation controls under Music Assistant's Advanced settings."""
+    entries = [
+        ConfigEntry(key="validation_heading", type=ConfigEntryType.DIVIDER,
+                    label="Advanced · LAN validation", advanced=True),
+        ConfigEntry(key=PLAYER, type=ConfigEntryType.STRING, required=False,
+                    label="Authorized test player or group", advanced=True),
+        ConfigEntry(key=RECEIVERS, type=ConfigEntryType.STRING, required=False,
+                    multi_value=True, label="Receiver evidence mappings",
+                    description="One protocol ID|TV entity|Android route entry per test output.",
+                    advanced=True),
+        ConfigEntry(key=YOUTUBE, type=ConfigEntryType.STRING, required=False,
+                    label="Approved YouTube test watch link", advanced=True),
+        ConfigEntry(key=LIVE, type=ConfigEntryType.STRING, required=False,
+                    label="Approved YouTube TV test watch link", advanced=True),
+        ConfigEntry(key=CORRECTION, type=ConfigEntryType.BOOLEAN, default_value=False,
+                    label="Include the live buffer correction trial", advanced=True),
+        ConfigEntry(key="validation_status", type=ConfigEntryType.LABEL,
+                    label=status, advanced=True),
+    ]
+    entries.extend(
+        ConfigEntry(key=key, type=ConfigEntryType.ACTION, label=title, action=key,
+                    action_label=title, advanced=True)
+        for key, title in ((START, "Run LAN validation"),
+                           (CANCEL, "Cancel LAN validation"),
+                           ("refresh_fire_tv_validation", "Refresh validation status"))
+    )
+    return tuple(entries)
 
 
 class ValidationRun:
